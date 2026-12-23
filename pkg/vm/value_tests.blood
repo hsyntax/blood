@@ -1,0 +1,212 @@
+namespace vm;
+
+priv fn sample_text(s: str) -> Value { .Text(s.clone()) }
+
+priv fn sample_list() -> Value { .List([.U64(7), .Text("abc")]) }
+
+priv fn sample_dict() -> Value fails { Fault } {
+    let fuel: u64 = 1000
+    let one = put(.Dict(Map.new()), sample_text("one"), .U64(1), mut fuel)?
+    put(one, sample_text("two"), sample_list(), mut fuel)?
+}
+
+/// A list chain `depth` levels deep, counting the innermost scalar.
+priv fn sample_nested(depth: u64) -> Value {
+    let v: Value = .U64(0)
+    for _ in 1..depth {
+        let items: Vec<Value> = []
+        items.push(move v)
+        v = .List(move items)
+    }
+    v
+}
+
+priv fn cost(v: Value) -> u64 fails { Fault } {
+    let fuel: u64 = 1000
+    charge(v, mut fuel)?
+    1000 - fuel
+}
+
+priv fn apply_with(op: u8, a: Value, b: Value, fuel: u64) -> Value fails { Fault } {
+    let left = fuel
+    combine(op, a, b, mut left)?
+}
+
+priv fn apply(op: u8, a: Value, b: Value) -> Value fails { Fault } {
+    apply_with(op, a, b, 1000)?
+}
+
+@budget(max_heap_allocs: 0)
+priv fn charge_without_allocating(v: Value, fuel: u64) -> bool {
+    let left = fuel
+    (try charge(v, mut left)).is_ok()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn combine_limited_without_allocating(op: u8, a: Value, b: Value, fuel: u64) -> bool {
+    let left = fuel
+    (try combine(op, a, b, mut left)) is .Err(.Limit)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn put_limited_without_allocating(obj: Value, key: Value, item: Value, fuel: u64) -> bool {
+    let left = fuel
+    (try put(obj, key, item, mut left)) is .Err(.Limit)
+}
+
+test "kind names every variant" {
+    assert Value.U64(1).kind() is .U64
+    assert Value.Bool(true).kind() is .Bool
+    assert sample_text("x").kind() is .Text
+    assert sample_list().kind() is .List
+    assert sample_dict()?.kind() is .Dict
+}
+
+test "charge counts nodes, text bytes and key bytes" {
+    assert cost(.U64(std.u64.MAX))? == 1
+    assert cost(.Bool(false))? == 1
+    assert cost(sample_text(""))? == 1
+    assert cost(sample_text("é"))? == 3
+    assert cost(sample_list())? == 6
+    assert cost(sample_dict()?)? == 14
+}
+
+test "charge accepts an exact budget and refuses one unit less" {
+    let dict = sample_dict()?
+    let exact: u64 = 14
+    charge(dict, mut exact)?
+    assert exact == 0
+    let short: u64 = 13
+    assert (try charge(dict, mut short)) is .Err(.Limit)
+}
+
+test "charge stops at depth 32" {
+    assert cost(sample_nested(32))? == 32
+    assert (try cost(sample_nested(33))) is .Err(.Limit)
+}
+
+test "charge and refused operations never allocate" {
+    let long = sample_text("a text that is much too long to be stored inline")
+    let list: Value = .List([long.clone(), long.clone()])
+    let fuel: u64 = 1000
+    let dict = put(.Dict(Map.new()), long, list, mut fuel)?
+    assert charge_without_allocating(dict, 1000)
+    assert !charge_without_allocating(dict, 100)
+    assert combine_limited_without_allocating(OP_CONCAT, long, long, 60)
+    assert combine_limited_without_allocating(OP_PUSH, list, long, 110)
+    assert combine_limited_without_allocating(OP_GET, dict, long, 60)
+    assert put_limited_without_allocating(dict, long, long, 200)
+}
+
+test "concat joins texts and charges the result" {
+    let out = apply(OP_CONCAT, sample_text("ab"), sample_text("cde"))?
+    assert out is .Text(s) && s == "abcde"
+    assert apply_with(OP_CONCAT, sample_text("ab"), sample_text("cde"), 6)?.kind() is .Text
+    assert (try apply_with(OP_CONCAT, sample_text("ab"), sample_text("cde"), 5)) is .Err(.Limit)
+    assert (try apply(OP_CONCAT, sample_text("ab"), .U64(1))) is .Err(.Type)
+    assert (try apply(OP_CONCAT, .U64(1), sample_text("ab"))) is .Err(.Type)
+}
+
+test "push returns a longer list and leaves its input alone" {
+    let list = sample_list()
+    let out = apply(OP_PUSH, list, .Bool(true))?
+    assert length(out)? == 3
+    assert length(list)? == 2
+    assert apply(OP_GET, out, .U64(1))? is .Text(s) && s == "abc"
+    assert apply(OP_GET, out, .U64(2))? is .Bool(b) && b
+    assert length(apply_with(OP_PUSH, list, .Bool(true), 7)?)? == 3
+    assert (try apply_with(OP_PUSH, list, .Bool(true), 6)) is .Err(.Limit)
+    assert (try apply(OP_PUSH, sample_dict()?, .U64(1))) is .Err(.Type)
+}
+
+test "push and put refuse a result deeper than 32" {
+    let empty: Value = .List([])
+    assert cost(apply(OP_PUSH, empty, sample_nested(31))?)? == 32
+    assert (try apply(OP_PUSH, empty, sample_nested(32))) is .Err(.Limit)
+    let fuel: u64 = 1000
+    assert cost(put(.Dict(Map.new()), sample_text(""), sample_nested(31), mut fuel)?)? == 32
+    assert (try put(.Dict(Map.new()), sample_text(""), sample_nested(32), mut fuel)) is .Err(.Limit)
+}
+
+test "get reads list indices and dict keys" {
+    let dict = sample_dict()?
+    assert apply(OP_GET, dict, sample_text("one"))? is .U64(n) && n == 1
+    let list = apply(OP_GET, dict, sample_text("two"))?
+    assert apply(OP_GET, list, .U64(0))? is .U64(n) && n == 7
+    assert apply_with(OP_GET, list, .U64(1), 4)?.kind() is .Text
+    assert (try apply_with(OP_GET, list, .U64(1), 3)) is .Err(.Limit)
+    assert (try apply_with(OP_GET, dict, sample_text("two"), 5)) is .Err(.Limit)
+}
+
+test "get traps on a miss and rejects the wrong selector" {
+    let list = sample_list()
+    let dict = sample_dict()?
+    assert (try apply(OP_GET, list, .U64(2))) is .Err(.Trap)
+    assert (try apply(OP_GET, list, .U64(std.u64.MAX))) is .Err(.Trap)
+    assert (try apply(OP_GET, dict, sample_text("three"))) is .Err(.Trap)
+    assert (try apply(OP_GET, list, sample_text("one"))) is .Err(.Type)
+    assert (try apply(OP_GET, dict, .U64(0))) is .Err(.Type)
+    assert (try apply(OP_GET, sample_text("abc"), .U64(0))) is .Err(.Type)
+}
+
+test "has reports key membership" {
+    let dict = sample_dict()?
+    assert apply(OP_HAS, dict, sample_text("two"))? is .Bool(b) && b
+    assert apply(OP_HAS, dict, sample_text("three"))? is .Bool(b) && !b
+    assert (try apply_with(OP_HAS, dict, sample_text("two"), 0)) is .Err(.Limit)
+    assert (try apply(OP_HAS, dict, .U64(0))) is .Err(.Type)
+    assert (try apply(OP_HAS, sample_list(), sample_text("two"))) is .Err(.Type)
+}
+
+test "equality compares texts and bools of the same kind" {
+    assert apply(OP_EQ, sample_text("a"), sample_text("a"))? is .Bool(b) && b
+    assert apply(OP_EQ, sample_text("a"), sample_text("b"))? is .Bool(b) && !b
+    assert apply(OP_NE, sample_text("a"), sample_text("b"))? is .Bool(b) && b
+    assert apply(OP_NE, sample_text("a"), sample_text("a"))? is .Bool(b) && !b
+    assert apply(OP_EQ, .Bool(false), .Bool(false))? is .Bool(b) && b
+    assert apply(OP_NE, .Bool(true), .Bool(false))? is .Bool(b) && b
+    assert (try apply_with(OP_EQ, .Bool(true), .Bool(true), 0)) is .Err(.Limit)
+    assert (try apply(OP_EQ, sample_text("true"), .Bool(true))) is .Err(.Type)
+    assert (try apply(OP_NE, .Bool(true), sample_text("true"))) is .Err(.Type)
+    assert (try apply(OP_EQ, sample_list(), sample_list())) is .Err(.Type)
+    assert (try apply(OP_EQ, .U64(1), .U64(1))) is .Err(.Type)
+}
+
+test "combine rejects an opcode it does not own" {
+    assert (try apply(0, .U64(1), .U64(1))) is .Err(.Invalid)
+}
+
+test "put replaces in place and leaves its input alone" {
+    let dict = sample_dict()?
+    let fuel: u64 = 1000
+    let out = put(dict, sample_text("one"), .Bool(true), mut fuel)?
+    assert length(out)? == 2
+    assert out is .Dict(entries) && entries.keys_view()[0] == "one"
+    assert apply(OP_GET, out, sample_text("one"))? is .Bool(b) && b
+    assert apply(OP_GET, dict, sample_text("one"))? is .U64(n) && n == 1
+}
+
+test "put charges the copy, the key and the item" {
+    let dict = sample_dict()?
+    let exact: u64 = 20
+    let out = put(dict, sample_text("three"), .U64(3), mut exact)?
+    assert exact == 0
+    assert cost(out)? == 20
+    let short: u64 = 19
+    assert (try put(dict, sample_text("three"), .U64(3), mut short)) is .Err(.Limit)
+}
+
+test "put needs a dict and a text key" {
+    let fuel: u64 = 1000
+    assert (try put(sample_list(), sample_text("k"), .U64(1), mut fuel)) is .Err(.Type)
+    assert (try put(.Dict(Map.new()), .U64(1), .U64(1), mut fuel)) is .Err(.Type)
+    assert fuel == 1000
+}
+
+test "length counts text bytes and container entries" {
+    assert length(sample_text("é"))? == 2
+    assert length(sample_list())? == 2
+    assert length(sample_dict()?)? == 2
+    assert (try length(.U64(3))) is .Err(.Type)
+    assert (try length(.Bool(true))) is .Err(.Type)
+}

@@ -1,0 +1,283 @@
+/// Translate trusted, linked BIR on the development machine into `vm` bytecode. Supports
+/// `u64`, `bool`, `str` and unit values. Any other reachable type or operation is refused.
+namespace blood.vm_probe;
+
+/// How the VM holds a BIR type. A unit register holds the integer zero.
+@derive(Copy)
+priv enum Held { Unit, U64, Bool, Text }
+
+/// A `view str` is held as its own copy: nothing may change the text while the view is live.
+priv fn held(m: compiler.BirModule, ty: u32) -> Held fails { blood.eval.Gap } {
+    if ty.to_u64() >= m.types.len() { fail blood.eval.Gap { what: "invalid type $ty" } }
+    match m.types[ty.to_u64()] {
+        .Unit => .Unit
+        .Bool => .Bool
+        .Scalar { scalar: compiler.BirScalar.U64 } => .U64
+        .Str => .Text
+        .View { elem } if elem.to_u64() < m.types.len() && m.types[elem.to_u64()] is .Str => .Text
+        _ => fail blood.eval.Gap { what: "only u64, bool, str and unit values are supported" }
+    }
+}
+
+priv fn binary_opcode(op: compiler.BirBinOp) -> u8 fails { blood.eval.Gap } {
+    match op {
+        .IntAddChecked | .IntAddNoWrap => vm.OP_ADD
+        .IntSubChecked | .IntSubNoWrap => vm.OP_SUB
+        .IntMulChecked | .IntMulNoWrap => vm.OP_MUL
+        .IntDivChecked | .IntDivNonZero => vm.OP_DIV
+        .IntRemChecked | .IntRemNonZero => vm.OP_REM
+        .IntAddWrap => vm.OP_WRAP_ADD
+        .IntSubWrap => vm.OP_WRAP_SUB
+        .IntMulWrap => vm.OP_WRAP_MUL
+        .Eq => vm.OP_EQ
+        .Ne => vm.OP_NE
+        .Lt => vm.OP_LT
+        .Le => vm.OP_LE
+        .Gt => vm.OP_GT
+        .Ge => vm.OP_GE
+        _ => fail blood.eval.Gap { what: "unsupported binary operation" }
+    }
+}
+
+/// Counts are checked before encoding a function. Its slots occupy the first
+/// registers, followed by the BIR temporaries in declaration order.
+priv fn temp_index(f: compiler.BirFunction, reg: u32) -> u8 fails { blood.eval.Gap } {
+    if reg.to_u64() >= f.reg_types.len() { fail blood.eval.Gap { what: "invalid register $reg" } }
+    (f.slots.len() + reg.to_u64()).to_u8()
+}
+
+priv fn slot_index(f: compiler.BirFunction, slot: u32) -> u8 fails { blood.eval.Gap } {
+    if slot.to_u64() >= f.slots.len() { fail blood.eval.Gap { what: "invalid slot $slot" } }
+    slot.to_u8()
+}
+
+priv fn block_index(f: compiler.BirFunction, block: u32) -> u8 fails { blood.eval.Gap } {
+    if block.to_u64() >= f.blocks.len() { fail blood.eval.Gap { what: "invalid block $block" } }
+    block.to_u8()
+}
+
+/// The functions an entry can call. A linked module also carries runtime helpers for native
+/// code, which no bytecode reaches and most of which could not be lowered.
+priv struct Reach {
+    /// The module row of each function, in bytecode order. The entry comes first.
+    priv order: Vec<u32>
+    /// The bytecode index of each function, by definition.
+    priv numbers: Vec<Option<u32>>
+}
+
+priv fn visit(mut calls: Reach, rows: Vec<Option<u32>>, def: u32) fails { blood.eval.Gap } {
+    let at = def.to_u64()
+    if at >= rows.len() { fail blood.eval.Gap { what: "unresolved function $def" } }
+    if calls.numbers[at].is_some() { return }
+    let row = rows[at] ?? fail blood.eval.Gap { what: "unresolved function $def" }
+    let number = calls.order.len()
+    if number == 255 { fail blood.eval.Gap { what: "expected at most 255 functions" } }
+    calls.numbers[at] = .Some(number.to_u32())
+    calls.order.push(row)
+}
+
+priv fn reachable(m: compiler.BirModule) -> Reach fails { blood.eval.Gap } {
+    let rows = blood.eval.eval_callees(m)
+    let calls = Reach { order: [], numbers: Vec.filled(rows.len(), Option<u32>.None) }
+    visit(mut calls, rows, m.entry)?
+    let at: u64 = 0
+    while at < calls.order.len() {
+        let row = calls.order[at].to_u64()
+        for block in m.functions[row].function.blocks {
+            for inst in block.insts {
+                if inst.op is compiler.BirOp.Call { callee, .. } { visit(mut calls, rows, callee)? }
+            }
+        }
+        at += 1
+    }
+    calls
+}
+
+priv fn function_index(calls: Reach, def: u32) -> u8 fails { blood.eval.Gap } {
+    if def.to_u64() < calls.numbers.len() && calls.numbers[def.to_u64()] is .Some(number) { return number.to_u8() }
+    fail blood.eval.Gap { what: "unresolved function $def" }
+}
+
+/// A place the callee only reads or takes is passed as a copy of its slot.
+priv fn argument_index(f: compiler.BirFunction, arg: compiler.BirCallArg) -> u8 fails { blood.eval.Gap } {
+    match arg {
+        .ByValue { reg, .. } => temp_index(f, reg)?
+        .ByPlace { place, convention } if place.projections.len() == 0 && !(convention is .Inout) => slot_index(f, place.root)?
+        _ => fail blood.eval.Gap { what: "unsupported call argument" }
+    }
+}
+
+priv fn lower_const(mut out: std.bytes.Bytes, dst: u8, value: compiler.BirLiteral) fails { blood.eval.Gap } {
+    match value {
+        .Unit => {
+            out.push_byte(vm.OP_CONST)
+            out.push_byte(dst)
+            out.push_u64_le(0)
+        }
+        .Bool { value: flag } => {
+            let bit: u8 = if flag { 1 } else { 0 }
+            out.push_byte(vm.OP_BOOL)
+            out.push_byte(dst)
+            out.push_byte(bit)
+        }
+        .Scalar { scalar: compiler.BirScalar.U64, bits } => {
+            out.push_byte(vm.OP_CONST)
+            out.push_byte(dst)
+            out.push_u64_le(bits)
+        }
+        _ => fail blood.eval.Gap { what: "unsupported constant" }
+    }
+}
+
+priv fn lower_inst(mut out: std.bytes.Bytes, m: compiler.BirModule, calls: Reach, f: compiler.BirFunction, op: compiler.BirOp) fails { blood.eval.Gap } {
+    match op {
+        .Const { dst, value } => lower_const(mut out, temp_index(f, dst)?, value)?
+        .StrConst { dst, value } => {
+            vm.text(mut out, temp_index(f, dst)?, value) ?? fail blood.eval.Gap { what: "string constant exceeds the module limit" }
+        }
+        .Copy { dst, src } => {
+            out.push_byte(vm.OP_COPY)
+            out.push_byte(temp_index(f, dst)?)
+            out.push_byte(temp_index(f, src)?)
+        }
+        .LoadPlace { dst, place } | .LendPlace { dst, place } if place.projections.len() == 0 => {
+            out.push_byte(vm.OP_COPY)
+            out.push_byte(temp_index(f, dst)?)
+            out.push_byte(slot_index(f, place.root)?)
+        }
+        .StorePlace { place, src } if place.projections.len() == 0 => {
+            out.push_byte(vm.OP_COPY)
+            out.push_byte(slot_index(f, place.root)?)
+            out.push_byte(temp_index(f, src)?)
+        }
+        .TakeSlot { dst, slot } => {
+            out.push_byte(vm.OP_COPY)
+            out.push_byte(temp_index(f, dst)?)
+            out.push_byte(slot_index(f, slot)?)
+        }
+        // Registers own their values, so there is no storage to release.
+        .DropSlot { .. } => ()
+        .Binary { dst, operand_ty, op: bin, lhs, rhs } => {
+            let opcode = binary_opcode(bin)?
+            match held(m, operand_ty)? {
+                .U64 => ()
+                .Bool if opcode == vm.OP_EQ || opcode == vm.OP_NE => ()
+                _ => fail blood.eval.Gap { what: "unsupported operands for a binary operation" }
+            }
+            out.push_byte(opcode)
+            out.push_byte(temp_index(f, dst)?)
+            out.push_byte(temp_index(f, lhs)?)
+            out.push_byte(temp_index(f, rhs)?)
+        }
+        // The VM has no negation: `!x` is `false == x`, with `dst` holding the `false`.
+        .Unary { dst, op: compiler.BirUnaryOp.BoolNot, src, .. } if dst != src => {
+            let to = temp_index(f, dst)?
+            out.push_byte(vm.OP_BOOL)
+            out.push_byte(to)
+            out.push_byte(0)
+            out.push_byte(vm.OP_EQ)
+            out.push_byte(to)
+            out.push_byte(to)
+            out.push_byte(temp_index(f, src)?)
+        }
+        .StrLen { dst, src } => {
+            out.push_byte(vm.OP_LEN)
+            out.push_byte(temp_index(f, dst)?)
+            out.push_byte(temp_index(f, src)?)
+        }
+        .StrEq { dst, lhs, rhs } => {
+            out.push_byte(vm.OP_EQ)
+            out.push_byte(temp_index(f, dst)?)
+            out.push_byte(temp_index(f, lhs)?)
+            out.push_byte(temp_index(f, rhs)?)
+        }
+        .StrConcat { dst, lhs, rhs } => {
+            out.push_byte(vm.OP_CONCAT)
+            out.push_byte(temp_index(f, dst)?)
+            out.push_byte(temp_index(f, lhs)?)
+            out.push_byte(temp_index(f, rhs)?)
+        }
+        .StrPush { place, src } if place.projections.len() == 0 => {
+            let slot = slot_index(f, place.root)?
+            out.push_byte(vm.OP_CONCAT)
+            out.push_byte(slot)
+            out.push_byte(slot)
+            out.push_byte(temp_index(f, src)?)
+        }
+        .Call { dst, callee, args } => {
+            let number = function_index(calls, callee)?
+            let row = calls.order[number.to_u64()].to_u64()
+            if args.len() > 255 || args.len() != m.functions[row].function.params.len() {
+                fail blood.eval.Gap { what: "invalid argument count for function $callee" }
+            }
+            out.push_byte(vm.OP_CALL)
+            out.push_byte(temp_index(f, dst)?)
+            out.push_byte(number)
+            out.push_byte(args.len().to_u8())
+            for arg in args { out.push_byte(argument_index(f, arg)?) }
+        }
+        _ => fail blood.eval.Gap { what: "unsupported instruction ${compiler.bir_op_name(op)} in function ${f.def}" }
+    }
+}
+
+priv fn lower_term(mut out: std.bytes.Bytes, f: compiler.BirFunction, term: compiler.BirTerminator) fails { blood.eval.Gap } {
+    match term {
+        .Return { value, .. } => {
+            out.push_byte(vm.OP_RET)
+            out.push_byte(temp_index(f, value)?)
+        }
+        .Jump { target } => {
+            out.push_byte(vm.OP_JUMP)
+            out.push_byte(block_index(f, target)?)
+        }
+        .Branch { cond, then_bb, else_bb, .. } => {
+            out.push_byte(vm.OP_BRANCH)
+            out.push_byte(temp_index(f, cond)?)
+            out.push_byte(block_index(f, then_bb)?)
+            out.push_byte(block_index(f, else_bb)?)
+        }
+        .Trap { .. } => out.push_byte(vm.OP_TRAP)
+        _ => fail blood.eval.Gap { what: "unsupported terminator" }
+    }
+}
+
+priv fn lower_function(mut out: std.bytes.Bytes, m: compiler.BirModule, calls: Reach, f: compiler.BirFunction) fails { blood.eval.Gap } {
+    let count = f.slots.len() + f.reg_types.len()
+    if count == 0 || count > 255 || f.params.len() > f.slots.len() || f.blocks.len() == 0 || f.blocks.len() > 255 {
+        fail blood.eval.Gap { what: "unsupported function dimensions" }
+    }
+    if f.fails is .Some || f.needs.len() != 0 || f.budget is .Some || f.wired.len() != 0 {
+        fail blood.eval.Gap { what: "expected a pure function without a declared budget" }
+    }
+    let _ = held(m, f.return_type)?
+    for ty in f.reg_types { let _ = held(m, ty)? }
+    for slot in f.slots { let _ = held(m, slot.ty)? }
+    for i in 0..f.params.len() {
+        if f.params[i].slot.to_u64() != i || f.params[i].convention is .Inout {
+            fail blood.eval.Gap { what: "expected initial value parameter slots" }
+        }
+    }
+    out.push_byte(f.params.len().to_u8())
+    out.push_byte(count.to_u8())
+    out.push_byte(f.blocks.len().to_u8())
+    for block in f.blocks {
+        for inst in block.insts { lower_inst(mut out, m, calls, f, inst.op)? }
+        lower_term(mut out, f, block.term)?
+    }
+}
+
+/// Encode the entry and everything it calls. The entry takes no arguments and returns a
+/// `u64`, `bool` or `str`. The result has already passed the VM's own loader.
+priv fn lower(m: compiler.BirModule) -> Vec<u8> fails { blood.eval.Gap } {
+    let calls = reachable(m)?
+    let entry = calls.order[0].to_u64()
+    let result = held(m, m.functions[entry].function.return_type)?
+    if result is .Unit || m.functions[entry].function.params.len() != 0 {
+        fail blood.eval.Gap { what: "expected an entry without parameters that returns u64, bool or str" }
+    }
+    let out = std.bytes.Bytes.new()
+    vm.header(mut out, calls.order.len().to_u8(), 0, []) ?? fail blood.eval.Gap { what: "invalid module header" }
+    for row in calls.order { lower_function(mut out, m, calls, m.functions[row.to_u64()].function)? }
+    let _ = vm.load(out.view_of()) ?? fail blood.eval.Gap { what: "invalid or oversized module" }
+    std.bytes.Bytes.into_vec(move out)
+}

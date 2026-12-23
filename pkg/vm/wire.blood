@@ -1,0 +1,109 @@
+namespace vm;
+pub const OP_CONST: u8 = 1
+pub const OP_COPY: u8 = 2
+pub const OP_ADD: u8 = 3
+pub const OP_SUB: u8 = 4
+pub const OP_MUL: u8 = 5
+pub const OP_DIV: u8 = 6
+pub const OP_REM: u8 = 7
+pub const OP_EQ: u8 = 8
+pub const OP_NE: u8 = 9
+pub const OP_LT: u8 = 10
+pub const OP_LE: u8 = 11
+pub const OP_GT: u8 = 12
+pub const OP_GE: u8 = 13
+pub const OP_WRAP_ADD: u8 = 14
+pub const OP_WRAP_SUB: u8 = 15
+pub const OP_WRAP_MUL: u8 = 16
+pub const OP_CALL: u8 = 17
+pub const OP_RET: u8 = 18
+pub const OP_JUMP: u8 = 19
+pub const OP_BRANCH: u8 = 20
+pub const OP_TRAP: u8 = 21
+pub const OP_TEXT: u8 = 22
+pub const OP_CONCAT: u8 = 23
+pub const OP_LEN: u8 = 24
+pub const OP_LIST: u8 = 25
+pub const OP_PUSH: u8 = 26
+pub const OP_GET: u8 = 27
+pub const OP_DICT: u8 = 28
+pub const OP_HAS: u8 = 29
+pub const OP_PUT: u8 = 30
+pub const OP_HOST: u8 = 31
+pub const OP_BOOL: u8 = 32
+
+/// BVM v2 adds a typed import table and separates booleans from integers.
+priv const MAGIC: u32 = 0x024d5642
+pub const MAX_BYTES: u64 = 1_048_576
+
+priv fn kind_tag(kind: Kind) -> u8 {
+    match kind { .U64 => 1, .Bool => 2, .Text => 3, .List => 4, .Dict => 5 }
+}
+
+priv fn read_kind(mut r: std.bytes.Reader) -> Kind fails { Fault } {
+    match byte(mut r)? {
+        1 => .U64
+        2 => .Bool
+        3 => .Text
+        4 => .List
+        5 => .Dict
+        _ => fail .Invalid
+    }
+}
+
+/// Start a module. Function and import references are zero-based indices.
+pub fn header(mut b: std.bytes.Bytes, functions: u8, entry: u8, imports: Vec<Import>) fails { Fault } {
+    if entry >= functions || imports.len() > 255 { fail .Invalid }
+    b.push_u32_le(MAGIC)
+    b.push_byte(functions)
+    b.push_byte(entry)
+    b.push_byte(imports.len().to_u8())
+    for spec in imports {
+        if spec.name.is_empty() || spec.name.len() > 255 || spec.params.len() > 255 { fail .Invalid }
+        b.push_byte(spec.name.len().to_u8())
+        b.push_str(spec.name)
+        b.push_byte(spec.params.len().to_u8())
+        for kind in spec.params { b.push_byte(kind_tag(kind)) }
+        b.push_byte(kind_tag(spec.result))
+    }
+}
+
+/// Append a UTF-8 string literal instruction.
+pub fn text(mut b: std.bytes.Bytes, dst: u8, s: str) fails { Fault } {
+    if s.len() > MAX_BYTES { fail .Limit }
+    b.push_byte(OP_TEXT)
+    b.push_byte(dst)
+    b.push_u32_le(s.len().to_u32())
+    b.push_str(s)
+}
+
+priv fn byte(mut r: std.bytes.Reader) -> u8 fails { Fault } {
+    r.u8() ?? fail .Invalid
+}
+
+priv fn index(mut r: std.bytes.Reader, bound: u64) -> u64 fails { Fault } {
+    let i = byte(mut r)?.to_u64()
+    if i >= bound { fail .Invalid }
+    i
+}
+
+priv fn utf8(mut r: std.bytes.Reader, n: u64) -> str fails { Fault } {
+    let bytes = r.take(n) ?? fail .Invalid
+    std.text.from_utf8_slice(bytes) ?? fail .Invalid
+}
+
+priv fn read_imports(mut r: std.bytes.Reader) -> Vec<Import> fails { Fault } {
+    let specs: Vec<Import> = []
+    let n = byte(mut r)?.to_u64()
+    for _ in 0..n {
+        let size = byte(mut r)?.to_u64()
+        if size == 0 { fail .Invalid }
+        let name = utf8(mut r, size)?
+        for prev in specs { if prev.name == name { fail .Invalid } }
+        let params: Vec<Kind> = []
+        let count = byte(mut r)?.to_u64()
+        for _ in 0..count { params.push(read_kind(mut r)?) }
+        specs.push(Import { name, params, result: read_kind(mut r)? })
+    }
+    specs
+}

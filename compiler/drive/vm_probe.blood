@@ -1,0 +1,71 @@
+/// Footprint experiment for trusted, linked BIR from the matching Blood toolchain.
+/// Each entry is built separately so the linker can discard the other paths.
+namespace blood.vm_probe;
+
+pub fn baseline() -> u8 { 0 }
+
+priv fn read_module() -> compiler.BirModule needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let data = std.bytes.Bytes.new()
+    while std.sys.Stdio.read_in(mut data)? > 0 {
+        if data.len() > 16_777_216 { fail std.Malformed { at: data.len() } }
+    }
+    compiler.decode_version(data.view_of(), compiler.WIRE_VERSION)?.module
+}
+
+priv fn count_functions() needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let m = read_module()?
+    std.sys.Stdio.write_out("${m.functions.len()}\n")?
+}
+
+priv fn execute(m: compiler.BirModule) -> u64 fails { blood.eval.Gap, blood.eval.Trap } {
+    if m.entry.to_u64() >= m.functions.len() { fail blood.eval.Gap { what: "missing entry" } }
+    let f = m.functions[m.entry.to_u64()].function
+    if f.params.len() != 0 || f.return_type.to_u64() >= m.types.len() || !(m.types[f.return_type.to_u64()] is compiler.BirTypeNode.Scalar { scalar: compiler.BirScalar.U64 }) {
+        fail blood.eval.Gap { what: "expected () -> u64" }
+    }
+    let heap = blood.eval.heap_new()
+    let how = blood.eval.EvalRun { budget: blood.eval.Budget { max_steps: 1_000_000 } }
+    let answer = blood.eval.eval_run(m, m.entry, [], mut heap, move how)?
+    blood.eval.eval_bits(answer.value)?
+}
+
+priv fn run_module() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let result = try { execute(read_module()?)? } catch {
+        std.Malformed { at } => { std.sys.Stdio.eprintln("invalid BIR at $at"); return 2 }
+        blood.eval.Gap { what } => { std.sys.Stdio.eprintln(what); return 3 }
+        blood.eval.Trap { func, steps, .. } => { std.sys.Stdio.eprintln("trap in function $func after $steps steps"); return 4 }
+        _ => ?
+    }
+    std.sys.Stdio.write_out("$result\n")?
+    0
+}
+
+pub fn decode() -> u8 {
+    provide { std.sys.SystemStdio } {
+        try { count_functions()?; 0 } catch {
+            std.sys.IoError { .. } => 1
+            std.Malformed { .. } => 2
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemStdio } {
+        run_module() catch { std.sys.IoError { .. } => 1 }
+    }
+}
+
+/// Read trusted linked BIR on stdin and write a compact module on stdout.
+pub fn convert() -> u8 {
+    provide { std.sys.SystemStdio } {
+        try {
+            let bytes = lower(read_module()?)?
+            std.sys.Stdio.write_out(bytes.view_of())?
+            0
+        } catch {
+            std.sys.IoError { .. } => 1
+            std.Malformed { at } => { std.sys.Stdio.eprintln("invalid BIR at $at"); 2 }
+            blood.eval.Gap { what } => { std.sys.Stdio.eprintln(what); 3 }
+        }
+    }
+}

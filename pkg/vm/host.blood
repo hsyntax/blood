@@ -1,0 +1,58 @@
+namespace vm
+
+/// A host function a program needs, with the types it was compiled against.
+pub struct Import {
+    pub name: str
+    pub params: Vec<Kind>
+    pub result: Kind
+}
+
+/// Functions the embedder lends to a program. The caller keeps the host and its state.
+pub trait Host {
+    /// The host's own declaration of `name`, or `.None` when it offers no such function.
+    fn signature(host: Self, name: str) -> Option<Import>
+
+    /// Runs `name`. Fail with `.Host` when the function itself fails.
+    fn call(mut host: Self, name: str, args: Vec<Value>) -> Value fails { Fault }
+}
+
+/// Offers nothing, so any program with an import is refused.
+@derive(Copy)
+priv struct NoHost {}
+
+impl Host for NoHost {
+    fn signature(host: Self, name: str) -> Option<Import> { .None }
+
+    fn call(mut host: Self, name: str, args: Vec<Value>) -> Value fails { Fault } {
+        fail .MissingHost
+    }
+}
+
+/// Checks every import against `host` before anything runs. An unknown name is `.MissingHost`,
+/// and a different parameter list or result is `.Type`.
+priv fn bind<H: Host>(imports: Vec<Import>, host: H) fails { Fault } {
+    for spec in imports {
+        let .Some(offered) = Host.signature(host, spec.name) else { fail .MissingHost }
+        if offered.name != spec.name || offered.result != spec.result { fail .Type }
+        if offered.params.len() != spec.params.len() { fail .Type }
+        for i in 0..spec.params.len() {
+            if offered.params[i] != spec.params[i] { fail .Type }
+        }
+    }
+}
+
+/// Calls one bound import. Arguments are checked before the host sees them, the result after.
+/// `.MissingHost` from the host passes through; its other failures become `.Host`, so a host
+/// cannot pass off its own failure as an interpreter fault.
+priv fn dispatch<H: Host>(mut host: H, spec: Import, args: Vec<Value>) -> Value fails { Fault } {
+    if args.len() != spec.params.len() { fail .Type }
+    for i in 0..args.len() {
+        if args[i].kind() != spec.params[i] { fail .Type }
+    }
+    let result = Host.call(mut host, spec.name, args) catch {
+        Fault.MissingHost => fail .MissingHost
+        _ => fail .Host
+    }
+    if result.kind() != spec.result { fail .Type }
+    result
+}

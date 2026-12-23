@@ -1,0 +1,10 @@
+/// Bounded interpreter for compact Blood bytecode.
+Package {
+    name: "vm"
+    src: "."
+    caps: []
+    batches: [
+        Batch { name: "vm", include: ["pkg/vm/*.blood"], exclude: ["pkg/vm/*_tests.blood"] }
+        Batch { name: "tests", marks: [.Test, .Leaf], include: ["pkg/vm/*_tests.blood"] }
+    ]
+}

@@ -1,0 +1,36 @@
+namespace vm_example;
+
+@derive(Copy)
+priv struct Greeter { priv calls: u64 = 0 }
+
+priv fn greeting() -> vm.Import {
+    vm.Import { name: "greet", params: [.Text], result: .Text }
+}
+
+impl vm.Host for Greeter {
+    fn signature(host: Self, name: str) -> Option<vm.Import> {
+        if name == "greet" { .Some(greeting()) } else { .None }
+    }
+
+    fn call(mut host: Self, name: str, args: Vec<vm.Value>) -> vm.Value fails { vm.Fault } {
+        if name != "greet" || args.len() != 1 { fail .MissingHost }
+        let .Text(person) = args[0] else { fail .Type }
+        host.calls += 1
+        .Text("Hello, $person!")
+    }
+}
+
+/// Create a record with a list of names, then call greet(record["names"][0]).
+priv fn demo() -> std.bytes.Bytes fails { vm.Fault } {
+    let b = std.bytes.Bytes.new()
+    vm.header(mut b, 1, 0, [greeting()])?
+    b.push_bytes([0, 5, 1])
+    vm.text(mut b, 0, "Ada")?
+    vm.text(mut b, 1, "names")?
+    b.push_bytes([vm.OP_LIST, 2, vm.OP_PUSH, 2, 2, 0])
+    b.push_bytes([vm.OP_DICT, 3, vm.OP_PUT, 3, 3, 1, 2])
+    b.push_bytes([vm.OP_GET, 2, 3, 1, vm.OP_CONST, 4])
+    b.push_u64_le(0)
+    b.push_bytes([vm.OP_GET, 0, 2, 4, vm.OP_HOST, 0, 0, 1, 0, vm.OP_RET, 0])
+    b
+}
