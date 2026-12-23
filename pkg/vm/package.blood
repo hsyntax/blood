@@ -1,4 +1,4 @@
-/// Bounded interpreter for compact Blood bytecode.
+/// Bounded interpreter for Bloodlet bytecode.
 Package {
     name: "vm"
     src: "."

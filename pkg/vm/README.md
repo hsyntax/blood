@@ -1,9 +1,63 @@
-# Embedding the Blood VM
+# Bloodlet
+
+Bloodlet is a scripting subset of Blood. Scripts use Blood syntax and compile
+ahead of time. Your application embeds the VM in `pkg/vm` and runs the resulting
+bytecode without a compiler.
+
+## Example scripts
+
+Each script below is a separate program with a zero-argument entry. The
+[compiler tests](../../compiler/drive/vm_probe_tests.blood) compare their
+results with Blood's evaluator.
+
+This pricing rule adds a flat fee to a line item and returns `510`.
+
+```blood
+namespace app;
+
+priv fn calculate(price: u64, quantity: u64) -> u64 {
+    price * quantity + 10
+}
+
+pub fn entry() -> u64 {
+    calculate(100, 5)
+}
+```
+
+This script formats matching and differing values, returning `"<right>[same>"`.
+
+```blood
+namespace app;
+
+priv fn wrap(a: str, b: str) -> str {
+    let out = if a == b {
+        std.text.concat("[", "same")
+    } else {
+        std.text.concat("<", b)
+    }
+    std.text.push(mut out, ">")
+    out
+}
+
+pub fn entry() -> str {
+    let tail = wrap("x", "x")
+    if std.text.len(tail) == 6 {
+        std.text.concat(wrap("left", "right"), tail)
+    } else {
+        std.text.concat("wrong ", "length")
+    }
+}
+```
+
+The [standalone example](../../bench/standalone-vm/host.blood) also runs the
+equivalent of `greet(record["names"][0])` and prints `Hello, Ada!`. It uses the
+bytecode API directly because the source converter does not yet support
+collections or host imports.
+
+## Embedding Bloodlet
 
 Add `Dep { name: "vm", caps: [] }` to your package's dependencies. The runtime
-uses the standard library and requires no system capabilities. Build scripts
-ahead of time and ship the bytecode with your application. Only the development
-machine needs the compiler.
+uses the standard library and requires no system capabilities.
 
 Load a module once and reuse it. The loader owns the decoded instructions and
 strings, so you can release the input buffer immediately. Each execution starts

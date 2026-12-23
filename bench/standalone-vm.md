@@ -1,4 +1,4 @@
-# Standalone Blood VM footprint
+# Bloodlet standalone VM footprint
 
 The Linux x86-64 [example application](standalone-vm/cli.blood) built to
 **99,448 bytes** after stripping. That includes the [VM](../pkg/vm/README.md),
@@ -28,16 +28,16 @@ blood test --dev --engine native pkg/vm/
 blood check pkg/vm/ app/
 blood lint pkg/vm/ app/
 blood build --release --opt z --lto full --strip-blame vm_example.main -o vm-example
-strip -o vm-example.stripped vm-example
-wc -c vm-example.stripped
-env -i /usr/bin/strace -e trace=%file -o vm-example.trace ./vm-example.stripped </dev/null
+strip -o bloodlet vm-example
+wc -c bloodlet
+env -i /usr/bin/strace -e trace=%file -o vm-example.trace ./bloodlet </dev/null
 ```
 
 The example prints scalar results and summarizes collections by size. Exit
 codes 1 through 7 indicate I/O error, invalid bytecode, resource limit, trap,
 type mismatch, missing import and host failure, respectively.
 
-## Convert a Blood program offline
+## Compile a Bloodlet script offline
 
 The [compiler test](../compiler/drive/vm_probe_tests.blood) uses the ordinary
 Blood frontend to compile a fixture that calls `calculate(100, 5)` and returns
@@ -53,7 +53,7 @@ blood build --dev blood.vm_probe.convert -o target/vm-integration/convert
 cd target/vm-integration
 ./convert < calculate.bir > calculate.bvm
 wc -c calculate.bir calculate.bvm
-env -i ./vm-example.stripped < calculate.bvm
+env -i ./bloodlet < calculate.bvm
 ```
 
 The 533-byte BIR fixture converted to a 67-byte module and printed `510`.
