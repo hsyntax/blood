@@ -10,9 +10,8 @@
 ///   with `OPEN_REPARSE_POINT` and non-inheritable handles on Windows), followed by regular-file
 ///   `fstat` and post-lock `fstatat(AT_SYMLINK_NOFOLLOW)` `file_id()` verification. Sibling threads
 ///   mutually exclude each other, children never inherit locks, and slot files are never unlinked.
-/// - Deadlock-freedom: every invocation owns one implicit self-token without acquiring a lock file;
-///   directory slots cap parallel workers above that baseline while recording the first worker in
-///   the pool whenever a slot is free so solo and racing runs avoid overshoot.
+/// - A batch can always use its caller's implicit slot. For independent compiler commands,
+///   [[jobserver_admit_command]] reserves that first slot before the CLI opens its store.
 ///
 /// Environment controls:
 /// - `BLOOD_JOBSERVER`: `"off"` / `"0"` / `"none"` / `"false"` disables coordination; an absolute
@@ -21,9 +20,8 @@
 ///   `/tmp/blood-jobserver-<uid>` on POSIX, and `%LOCALAPPDATA%\blood-jobserver` (else `%TEMP%` /
 ///   `%TMP%`) on Windows.
 /// - `BLOOD_JOBSERVER_SLOTS`: optional positive decimal override (`1..=64`) for the pool slot cap.
-///   Precedence: `BLOOD_JOBSERVER_SLOTS` -> explicit `BLOOD_JOBS` (if `> 64`, coordination falls
-///   open so explicit widths above the slot ceiling stay exact) -> `ram_aware_jobs_default` using
-///   effective cores (clamped by Linux cgroup v2 `cpu.max`) and available memory (Linux
+///   Commands default to one fewer than the effective CPU count, minimum one. `BLOOD_JOBS`
+///   limits the request from each command. Standalone batches also respect available memory (Linux
 ///   `/proc/meminfo` `MemAvailable` and cgroup v2 `min(memory.max, memory.high) -
 ///   (memory.current - inactive_file)` — `memory.swap.max` is parsed separately without
 ///   capping or adding to RAM — falling back to [[host_ram_gib]]).
@@ -61,7 +59,7 @@ pub struct JobPool {
     active: bool = false,
 }
 
-/// A batch of acquired jobserver slot descriptors for a parallel emit fan-out.
+/// A batch of acquired jobserver slot descriptors for a command or parallel fan-out.
 /// Release promptly via `defer blood.drive_core.jobserver_release(mut lease)`.
 pub struct JobLease {
     fds: Vec<i32>,
@@ -419,18 +417,7 @@ priv fn js_linux_limits() -> (Option<u64>, Option<u64>) needs { std.os.Libc } {
     (cg.cpu, js_min_opt(meminfo_gib, cg.avail_ram_gib))
 }
 
-/// Resolves the pool slot cap (`1..=64`) with precedence:
-/// `BLOOD_JOBSERVER_SLOTS` -> explicit `BLOOD_JOBS` (returns `None` when `> 64` so callers fail
-/// open instead of silently capping an explicit width) -> automatic `ram_aware_jobs_default` over
-/// effective cores and available/total RAM.
-pub fn jobserver_resolve_cap(gib_per_worker: u64) -> Option<u64> needs { std.os.Libc } {
-    if parse_jobs_override(env_text("BLOOD_JOBSERVER_SLOTS")) is .Some(n) {
-        return .Some(js_clamp_slots(n))
-    }
-    if env_jobs() is .Some(explicit) {
-        if explicit > JOBSERVER_MAX_SLOTS { return .None }
-        return .Some(explicit)
-    }
+priv fn js_host_limits() -> (u64, Option<u64>) needs { std.os.Libc } {
     let cores = std.os.cpu_count()
     let ram = host_ram_gib()
     if std.os.target() is .Linux {
@@ -443,7 +430,24 @@ pub fn jobserver_resolve_cap(gib_per_worker: u64) -> Option<u64> needs { std.os.
             }
         }
     }
-    .Some(js_clamp_slots(ram_aware_jobs_default(cores, ram, gib_per_worker)))
+    (cores, ram)
+}
+
+priv fn js_default_slots(cores: u64) -> u64 {
+    if cores <= 1u64 { 1u64 } else { js_clamp_slots(cores - 1u64) }
+}
+
+/// Standalone batches retain their per-worker memory ceiling and explicit width override.
+pub fn jobserver_resolve_cap(gib_per_worker: u64) -> Option<u64> needs { std.os.Libc } {
+    if parse_jobs_override(env_text("BLOOD_JOBSERVER_SLOTS")) is .Some(n) {
+        return .Some(js_clamp_slots(n))
+    }
+    if env_jobs() is .Some(explicit) {
+        if explicit > JOBSERVER_MAX_SLOTS { return .None }
+        return .Some(explicit)
+    }
+    let (cores, ram) = js_host_limits()
+    .Some(ram_aware_jobs_default(js_default_slots(cores), ram, gib_per_worker))
 }
 
 priv fn js_is_private_dir_stat(st: std.sys.CStat, uid: u32) -> bool {
@@ -539,9 +543,15 @@ pub fn jobserver_open_in(dir_path: str, cap: u64) -> JobPool needs { std.os.Libc
 /// (`0700`/UID on POSIX; non-symlink/junction directory handle on Windows).
 pub fn jobserver_open(gib_per_worker: u64) -> JobPool needs { std.os.Libc } {
     if std.os.target() is .Wasm { return js_inactive() }
+    // The CLI already holds the descriptors for this process's worker budget.
+    if js_command_width() is .Some { return js_inactive() }
     let raw_env = std.text.trim(env_text("BLOOD_JOBSERVER"))
     if js_is_disabled_value(raw_env) { return js_inactive() }
     let .Some(cap) = jobserver_resolve_cap(gib_per_worker) else { return js_inactive() }
+    js_open_pool(raw_env, cap)
+}
+
+priv fn js_open_pool(raw_env: str, cap: u64) -> JobPool needs { std.os.Libc } {
     if !js_is_auto_value(raw_env) {
         return jobserver_open_in(raw_env, cap)
     }
@@ -748,4 +758,96 @@ pub fn jobserver_release(mut lease: JobLease) needs { std.os.Libc } {
         let fd = lease.fds.pop() ?? break
         jobserver_release_fd(fd)
     }
+}
+
+// This is internal process state. A child inherits the marker but never the parent's
+// full allowance. Its calling worker already occupies one slot while waiting for it.
+priv const JS_COMMAND_ENV: str = "BLOOD_JOBSERVER_LEASE"
+
+priv fn js_command_owner(raw: str) -> Option<(u64, u64)> {
+    if raw == "" { return .None }
+    let parts = raw.split(":")
+    if parts.len() != 2 { return .None }
+    let pid = parse_jobs_override(parts[0]) ?? return .None
+    let width = if parts[1] == "0" { 0u64 } else { parse_jobs_override(parts[1]) ?? return .None }
+    if width > JOBSERVER_MAX_SLOTS { return .None }
+    .Some((pid, width))
+}
+
+priv fn js_command_width() -> Option<u64> needs { std.os.Libc } {
+    let .Some((pid, width)) = js_command_owner(env_text(JS_COMMAND_ENV)) else { return .None }
+    if pid == std.os.current_pid().to_u64() { .Some(width) } else { .None }
+}
+
+/// Only top-level commands wait. Take any positive grant immediately, so two
+/// contenders can never each hold half the pool while waiting for more.
+priv fn js_wait_for_command(pool: JobPool, wanted: u64, pause: || -> ()) -> JobLease needs { std.os.Libc } {
+    loop {
+        let lease = jobserver_acquire(pool, wanted)
+        if !lease.active || !lease.fds.is_empty() { return lease }
+        pause()
+    }
+}
+
+/// The process entrypoint owns this reservation until [[jobserver_leave_command]].
+pub struct CommandAdmission {
+    priv lease: JobLease = JobLease { fds: [], active: false },
+    priv previous: Option<str> = .None,
+}
+
+/// Empty guard for metadata commands and in-memory requests.
+pub fn CommandAdmission.inactive() -> CommandAdmission { CommandAdmission {} }
+
+/// A CLI override for the per-user pool. Inherit reads the environment, defaulting to on.
+@derive(Copy, Eq)
+pub enum JobserverMode { Inherit, On, Off, Slots(u64) }
+
+/// Reserve workers before opening a store. The pool size is independent of the request
+/// from this command, so a small BLOOD_JOBS does not shrink the pool for other agents.
+pub fn jobserver_admit_command(mode: JobserverMode) -> CommandAdmission needs { std.os.Libc } {
+    if std.os.target() is .Wasm || js_command_width() is .Some { return CommandAdmission {} }
+    let raw = std.text.trim(env_text("BLOOD_JOBSERVER"))
+    let previous = provide { std.sys.SystemEnv } { std.sys.Env.var(JS_COMMAND_ENV) }
+    let pid = std.os.current_pid().to_u64()
+    if mode is .Off {
+        // Disable the phase-local pools too, without overwriting the user's directory.
+        host_setenv(JS_COMMAND_ENV, "$pid:0")
+        return CommandAdmission { lease: JobLease { fds: [], active: true }, previous }
+    }
+    if js_is_disabled_value(raw) {
+        if mode is .Inherit { return CommandAdmission {} }
+        raw = "auto"
+    }
+    let lease = if js_command_owner(previous.clone() ?? "") is .Some((_, inherited)) && inherited > 0u64 {
+        JobLease { fds: [], active: true }
+    } else {
+        let (cores, ram) = js_host_limits()
+        let cap = match mode {
+            .Slots(n) => js_clamp_slots(n)
+            _ => js_clamp_slots(parse_jobs_override(env_text("BLOOD_JOBSERVER_SLOTS")) ?? js_default_slots(cores))
+        }
+        let pool = js_open_pool(raw, cap)
+        if !pool.active { return CommandAdmission {} }
+        defer jobserver_close(pool)
+        let wanted = query_jobs_for(env_jobs(), cores, ram)
+        let delay = LOCK_BACKOFF_MIN_NS
+        js_wait_for_command(pool, wanted, || {
+            provide { std.sys.Clock.Live } { std.sys.Clock.sleep(std.time.nanos(delay)) }
+            delay = lock_next_backoff_ns(delay)
+        })
+    }
+    if lease.active {
+        let width = std.num.max(1u64, lease.fds.len())
+        host_setenv(JS_COMMAND_ENV, "$pid:$width")
+    }
+    CommandAdmission { lease, previous }
+}
+
+/// Restore inherited process state and release the grant on every normal exit.
+pub fn jobserver_leave_command(mut admission: CommandAdmission) needs { std.os.Libc } {
+    if !admission.lease.active { return }
+    if admission.previous is .Some(value) { host_setenv(JS_COMMAND_ENV, value) }
+    else { host_unsetenv(JS_COMMAND_ENV) }
+    jobserver_release(mut admission.lease)
+    admission.lease.active = false
 }

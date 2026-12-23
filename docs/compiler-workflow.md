@@ -72,6 +72,32 @@ blood load --stage-only .
 - `--failed` reruns the last failures, `--last` prints the last report, and `--slowest N` lists the
   slowest tests.
 
+## Sharing a machine
+
+`check`, `lint`, `build` and `test` (except `test --last`) share compiler worker
+slots across checkouts by default. The pool has one fewer slot than the effective
+CPU count, with a minimum of one and a maximum of 64. Linux CPU quotas count.
+An eight-vCPU host normally has seven slots.
+
+```sh
+blood check --jobserver off                 # bypass coordination for this command
+blood lint --jobserver on                   # enable it even if disabled in the environment
+blood test --jobserver-slots 6              # use a fixed pool size of 1 to 64
+```
+
+Use the same pool size for every participating agent. Each command tries to reserve
+its requested width before opening the store, waits if no slot is free and keeps
+its grant until it exits. A single command can reserve the entire pool. Set
+`BLOOD_JOBS=2` in each agent to request at most two workers per command. A nested
+Blood command inheriting the environment uses one of its caller's slots. The
+budget covers compiler workers controlled by `BLOOD_JOBS`. Other runtime threads
+and external programs can still use CPU.
+
+Flags override `BLOOD_JOBSERVER=off` and `BLOOD_JOBSERVER_SLOTS`. Agents running
+as the same user normally share a jobserver directory. If their runtime directories
+differ, set `BLOOD_JOBSERVER` to the same absolute private directory (mode 0700 on
+Unix). If the directory or locks are unusable, commands proceed locally.
+
 ## Build options
 
 | Flag | Use |

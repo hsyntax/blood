@@ -73,12 +73,12 @@ pub const VERB_SPECS: [VerbSpec; 18] = [
     VerbSpec { kind: CommandVerb.Daemon, verb: "daemon", args_help: "start|stop|status|serve [--stdio]", flags: "--stdio", store_policy: StorePolicy.NoStore, stage: blood.drive_core.ProfileStage.StoreCommit, identity: false, accepts_frozen: false },
     VerbSpec { kind: CommandVerb.Lsp, verb: "lsp", args_help: "", flags: "", store_policy: StorePolicy.NoStore, stage: blood.drive_core.ProfileStage.Check, identity: false, supports_json: false, accepts_frozen: false },
     VerbSpec { kind: CommandVerb.Load, verb: "load", args_help: "[--stage-only] DIR", flags: "--stage-only", store_policy: StorePolicy.ReadOnly, stage: blood.drive_core.ProfileStage.Stage, identity: true },
-    VerbSpec { kind: CommandVerb.Check, verb: "check", args_help: "[PATH|SYM...]", flags: "", store_policy: StorePolicy.SyncWorkspace, stage: blood.drive_core.ProfileStage.Check, identity: true },
-    VerbSpec { kind: CommandVerb.Lint, verb: "lint", args_help: "[--fix [--dry-run]] [--dead [--entry NAME]...] [NAME|FILE...]", flags: "--fix --dry-run --dead --entry=+", store_policy: StorePolicy.SyncWorkspace, stage: blood.drive_core.ProfileStage.Check, identity: true },
-    VerbSpec { kind: CommandVerb.Test, verb: "test", args_help: "[TARGET...] [-k TEXT]... [--exact] [--tag TAG]... [--skip-tag TAG]... [-x | --fail-fast] [--all-reaching] [--list] [--last] [--failed] [--dev | --release] [--guard[=underflow]] [--asan | --tsan | --ubsan] [--seed N | --seeds N|START:COUNT | --fuzz N|Ns | --replay TOKEN] [--trials N] [--shrink-probes N] [--engine vm|native] [--trace] [--timeout SEC|TEST=SEC]... [--show-output] [--update] [--slowest N]", flags: "--all-reaching --timeout=+ -k=+ --exact --tag=+ --skip-tag=+ -x --fail-fast --show-output --update --list --last --failed --dev --release --guard? --asan --tsan --ubsan --trace --seed= --seeds= --fuzz= --engine= --replay= --slowest= --trials= --shrink-probes=", store_policy: StorePolicy.SyncWorkspace, stage: blood.drive_core.ProfileStage.TestRun, identity: true },
+    VerbSpec { kind: CommandVerb.Check, verb: "check", args_help: "[PATH|SYM...]", flags: "--jobserver= --jobserver-slots=", store_policy: StorePolicy.SyncWorkspace, stage: blood.drive_core.ProfileStage.Check, identity: true },
+    VerbSpec { kind: CommandVerb.Lint, verb: "lint", args_help: "[--fix [--dry-run]] [--dead [--entry NAME]...] [NAME|FILE...]", flags: "--fix --dry-run --dead --entry=+ --jobserver= --jobserver-slots=", store_policy: StorePolicy.SyncWorkspace, stage: blood.drive_core.ProfileStage.Check, identity: true },
+    VerbSpec { kind: CommandVerb.Test, verb: "test", args_help: "[TARGET...] [-k TEXT]... [--exact] [--tag TAG]... [--skip-tag TAG]... [-x | --fail-fast] [--all-reaching] [--list] [--last] [--failed] [--dev | --release] [--guard[=underflow]] [--asan | --tsan | --ubsan] [--seed N | --seeds N|START:COUNT | --fuzz N|Ns | --replay TOKEN] [--trials N] [--shrink-probes N] [--engine vm|native] [--trace] [--timeout SEC|TEST=SEC]... [--show-output] [--update] [--slowest N]", flags: "--all-reaching --timeout=+ -k=+ --exact --tag=+ --skip-tag=+ -x --fail-fast --show-output --update --list --last --failed --dev --release --guard? --asan --tsan --ubsan --trace --seed= --seeds= --fuzz= --engine= --replay= --slowest= --trials= --shrink-probes= --jobserver= --jobserver-slots=", store_policy: StorePolicy.SyncWorkspace, stage: blood.drive_core.ProfileStage.TestRun, identity: true },
     VerbSpec { kind: CommandVerb.Bench, verb: "bench", args_help: "[-k SUBSTR] [--samples N] [--warmup-ms MS] [--min-ms MS] [--hw] [--compare REF] [--save PATH|NAME] [--sums TSV] [--twin NAME] [FILE|DIR|NAME...]", flags: "-k= --samples= --warmup-ms= --min-ms= --hw --save= --compare= --sums= --twin=", store_policy: StorePolicy.SyncWorkspace, stage: blood.drive_core.ProfileStage.TestRun, identity: true },
     VerbSpec { kind: CommandVerb.Show, verb: "show", args_help: "[--sig [--docs] | --docs | --callers [--kind calls|types|traits|impls|all] | --expanded] [--all] SYM...", flags: "--sig --docs --callers --expanded --all --kind=", store_policy: StorePolicy.SyncWorkspace, stage: blood.drive_core.ProfileStage.StoreCommit, identity: false },
-    VerbSpec { kind: CommandVerb.Build, verb: "build", args_help: "[ENTRY] [-o OUT] [--dev | --release] [--emit exe|dylib|cdylib|staticlib|ir] [--opt 0|1|2|3|s|z] [--lto off|thin|full] [--pgo off|generate[=DIR]|use=PATH] [--asan | --tsan | --ubsan] [--symbols] [--emit-header PATH] [--rt-prefix NAME] [--state-type TYPE] [--target TRIPLE]", flags: "--dev --release --emit= --opt= --lto= --pgo= --asan --tsan --ubsan --symbols --emit-header= --rt-prefix= --state-type= -o= --target=", hidden_flags: "--strip-blame --no-fallback --export-rt --dylib --cdylib --staticlib --emit-ir --std-store=", store_policy: StorePolicy.SyncWorkspace, stage: blood.drive_core.ProfileStage.Emit, identity: true },
+    VerbSpec { kind: CommandVerb.Build, verb: "build", args_help: "[ENTRY] [-o OUT] [--dev | --release] [--emit exe|dylib|cdylib|staticlib|ir] [--opt 0|1|2|3|s|z] [--lto off|thin|full] [--pgo off|generate[=DIR]|use=PATH] [--asan | --tsan | --ubsan] [--symbols] [--emit-header PATH] [--rt-prefix NAME] [--state-type TYPE] [--target TRIPLE]", flags: "--dev --release --emit= --opt= --lto= --pgo= --asan --tsan --ubsan --symbols --emit-header= --rt-prefix= --state-type= -o= --target= --jobserver= --jobserver-slots=", hidden_flags: "--strip-blame --no-fallback --export-rt --dylib --cdylib --staticlib --emit-ir --std-store=", store_policy: StorePolicy.SyncWorkspace, stage: blood.drive_core.ProfileStage.Emit, identity: true },
     VerbSpec { kind: CommandVerb.Run, verb: "run", args_help: "[--dev | --release] [--symbols] [--target TRIPLE] [ENTRY | FILE.blood] [-- ARGS...]", flags: "--dev --release --symbols --target=", store_policy: StorePolicy.NoStore, stage: blood.drive_core.ProfileStage.Emit, identity: true, supports_json: false },
     VerbSpec { kind: CommandVerb.Profile, verb: "profile", args_help: "[ENTRY|TARGET...] [--bin PATH] [--profdata PATH] [--cdylib] [--static] [--release] [--sample] [--lines] [--callers SUBSTR] [--sampler MODE] [--folded PATH] [--samply] [--prove] [--alloc] [--heap-live] [--against CMD] [--threads LIST] [--fn SUBSTR] [--asm] [--diff-asm PATH[:SYM]] [--mca] [--limit N] [--runs N] [--warmup N] [--allow-exit CODES] [--no-checksum] [--bytes N] [--sums TSV] [--save TAG|PATH] [--compare TAG|PATH] [--target TRIPLE] [-- ARGS...]", flags: "--bin= --cdylib --static --release --sample --lines --callers= --sampler= --folded= --samply --prove --against= --asm --diff-asm= --mca --alloc --heap-live --threads= --fn= --limit= --runs= --warmup= --allow-exit= --no-checksum --bytes= --sums= --save= --compare= --target= --profdata=", store_policy: StorePolicy.SyncWorkspace, stage: blood.drive_core.ProfileStage.Emit, identity: true },
     VerbSpec { kind: CommandVerb.Map, verb: "map", args_help: "[PATH|GLOB...] [--in DIR]... [--file PATH]... [--sig] [--docs] [--deps] [--hotspots] [--smells] [--outline] [--kind fn|type|trait|impl|test] [--names] [--all] [--limit N]", flags: "--sig --docs --deps --hotspots --smells --outline --kind= --names --all --in=+ --file=+ --limit=", store_policy: StorePolicy.SyncWorkspace, stage: blood.drive_core.ProfileStage.StoreCommit, identity: false },
@@ -155,6 +155,7 @@ pub struct CliInvocation {
     color: std.sys.ColorMode = std.sys.ColorMode.Auto
     profile: ProfileOutput = ProfileOutput.Off
     errors: blood.diag.ErrorLimit = blood.diag.ErrorLimit.Default
+    pub jobserver: blood.drive_core.JobserverMode = .Inherit
     frozen: bool = false
     db_explicit: bool = false
     branch_explicit: bool = false
@@ -1181,6 +1182,9 @@ pub fn verb_help(word: str) -> str {
     let out = "usage: blood ${sp.verb}"
     if sp.args_help != "" { out.push(" ${sp.args_help}") }
     out.push("\n")
+    if sp.flags.contains("--jobserver=") {
+        out.push("Share compiler workers across commands with --jobserver on|off (default on). Use --jobserver-slots N (1–64) to override the default of one fewer than the available CPUs, minimum one.\n")
+    }
     if word == "test" {
         out.push("Fuzz (--fuzz) uses candidates (50) or seconds (30s) per target. --dev is the default; --release (-O3) combines freely with --guard[=underflow] or one of --asan/--tsan/--ubsan (not both). Trace one test, one seed or one replay on the VM.\n")
         out.push("env: BLOOD_TEST_TIMEOUT_MS=MS (default timeout), BLOOD_TEST_VM=1 (VM lane for pure tests), BLOOD_TEST_CC=clang|libllvm, BLOOD_TEST_COHORT=0|1 (disable/force cohorting), BLOOD_TEST_ALL_REACHING=1 (same as --all-reaching), BLOOD_TEST_PROFILE=1 (phase timings), BLOOD_NO_VERDICT_CACHE=1 (bypass cached verdicts)\n")
@@ -1695,7 +1699,25 @@ pub fn parse_args(args: Vec<str>, default_db: str, default_format: blood.diag.Re
     if frozen && cmd is Command.Lint { fix: Option.Some(Apply.Commit), .. } {
         fail CliError.BadOperand { verb: "lint", arg: "--frozen", want: "--frozen cannot be used with `lint --fix` without --dry-run", refusal: true }
     }
-    CliInvocation { db, branch, format, color, profile, errors, frozen, db_explicit, branch_explicit, cmd, verb: verb_word.clone(), argv: args.clone() }
+    let jobserver = parse_jobserver_mode(verb_word, split)?
+    CliInvocation { db, branch, format, color, profile, errors, frozen, db_explicit, branch_explicit, jobserver, cmd, verb: verb_word.clone(), argv: args.clone() }
+}
+
+priv fn parse_jobserver_mode(verb: str, split: SplitFlags) -> blood.drive_core.JobserverMode fails { CliError } {
+    let enabled: blood.drive_core.JobserverMode = match split.values.lookup("--jobserver") {
+        .None => .Inherit
+        .Some("on") => .On
+        .Some("off") => .Off
+        .Some(word) => fail CliError.BadOperand { verb: verb.clone(), arg: word.clone(), want: "on or off for --jobserver" }
+    }
+    let .Some(raw) = split.values.lookup("--jobserver-slots") else { return enabled }
+    if enabled is .Off {
+        fail CliError.BadOperand { verb: verb.clone(), arg: "--jobserver-slots", want: "--jobserver-slots cannot be combined with --jobserver off", refusal: true }
+    }
+    if blood.drive_core.parse_jobs_override(raw) is .Some(n) && n <= blood.drive_core.JOBSERVER_MAX_SLOTS {
+        return .Slots(n)
+    }
+    fail CliError.BadOperand { verb: verb.clone(), arg: raw.clone(), want: "1 to 64 for --jobserver-slots" }
 }
 
 /// `--format=tty|compact|json`'s word, or the one refusal that names all three.

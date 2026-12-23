@@ -1305,6 +1305,8 @@ priv fn is_query_routed_verb(verb: str) -> bool {
 }
 
 priv fn sample_argv_for_flag(verb: str, flag: str) -> Vec<str> {
+    if flag == "--jobserver" { return [verb.clone(), flag.clone(), "on"] }
+    if flag == "--jobserver-slots" { return [verb.clone(), flag.clone(), "4"] }
     if verb == "load" { return ["load", flag.clone(), "."] }
     if verb == "lint" {
         if flag == "--dry-run" { return ["lint", "--fix", "--dry-run"] }
@@ -1461,7 +1463,7 @@ test "cli_parse: removed placeholder flags are absent from help and fail with Un
     }
 
     // Companion flags that remain live stay advertised.
-    assert !verb_help("check").contains("flags: ")
+    assert verb_help("check").contains("--jobserver-slots")
     assert has_flag_token(verb_help("lint"), "--fix") && has_flag_token(verb_help("lint"), "--dry-run")
     assert has_flag_token(verb_help("build"), "--emit") && !has_flag_token(verb_help("build"), "--cdylib")
     assert !has_flag_token(verb_help("load"), "--check") && has_flag_token(verb_help("load"), "--stage-only")
@@ -1477,6 +1479,25 @@ test "cli_parse: removed placeholder flags are absent from help and fail with Un
     assert try { let _ = pa(["--max-errors=2", "check"])?; false } catch { e => e is CliError.UnknownFlag { flag: "--max-errors=2" } }
     assert try { let _ = pa(["check", "--max-errors", "2"])?; false } catch { e => e is CliError.UnknownFlag { flag: "--max-errors" } }
     assert try { let _ = pa(["check", "--max-errors=2"])?; false } catch { e => e is CliError.UnknownFlag { flag: "--max-errors=2" } }
+}
+
+test "jobserver: command admission flags select a mode and reject invalid budgets" {
+    for verb in ["check", "lint", "test", "build"] {
+        assert pa([verb.clone()])?.jobserver is .Inherit
+        assert pa([verb.clone(), "--jobserver", "on"])?.jobserver is .On
+        assert pa([verb.clone(), "--jobserver=off"])?.jobserver is .Off
+        assert pa([verb.clone(), "--jobserver-slots=1"])?.jobserver is .Slots(1)
+        assert pa([verb.clone(), "--jobserver", "on", "--jobserver-slots", "64"])?.jobserver is .Slots(64)
+        assert verb_help(verb).contains("--jobserver on|off")
+        for bad in ["0", "-1", "65", "many"] {
+            assert try { let _ = pa([verb.clone(), "--jobserver-slots", bad.clone()])?; false } catch { e => e is .BadOperand }
+        }
+        assert try { let _ = pa([verb.clone(), "--jobserver=off", "--jobserver-slots=2"])?; false } catch { e => e is .BadOperand }
+        assert try { let _ = pa([verb.clone(), "--jobserver=maybe"])?; false } catch { e => e is .BadOperand }
+        assert cli_needs_admission(pa([verb.clone()])?.cmd)
+    }
+    assert !cli_needs_admission(pa(["test", "--last"])?.cmd)
+    assert !cli_needs_admission(pa(["map"])?.cmd)
 }
 
 test "cli_parse: every flag advertised in verb help and global help is admitted" {

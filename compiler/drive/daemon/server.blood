@@ -233,6 +233,8 @@ priv fn daemon_run_invocation(
             }
         }
     }
+    let admission = blood.drive_core.jobserver_admit_command(inv.jobserver)
+    defer blood.drive_core.jobserver_leave_command(mut admission)
     let prof = blood.drive_core.RunProfile.off()
     let rendered = try {
         daemon_ensure_std(mut srv, mut disk, inv.db)?
