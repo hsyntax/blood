@@ -155,7 +155,7 @@ fn k2_verdict_quiet_env(name: str) -> bool {
     // are bound separately.
     tail == "QUERY_PROFILE" || tail == "DEV_STATS" || tail == "TEST_PROFILE" || tail == "SHARD_TIMING" ||
         tail == "NATIVE_PROBE_TIMEOUT_MS" || tail == "DB" ||
-        name == "BLOOD_JOBS" || name == "BLOOD_OBJ_CACHE" ||
+        name == "BLOOD_JOBS" || name == "BLOOD_JOBSERVER_LEASE" || name == "BLOOD_OBJ_CACHE" ||
         name == "BLOOD_WS_TEST_DB" || name == "BLOOD_WS_TEST_BRANCH" ||
         name == blood.runner.WS_TEST_COMPILER_ENV || tail == "SESSION" ||
         tail == "NO_VERDICT_CACHE" || tail == "TEST_COHORT"

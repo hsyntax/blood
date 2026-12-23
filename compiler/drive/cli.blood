@@ -556,6 +556,14 @@ priv fn cli_annotate_superseded(move result: blood.diag.Rendered, fmt: blood.dia
     result
 }
 
+priv fn cli_needs_admission(cmd: Command) -> bool {
+    match cmd {
+        .Check { .. } | .Lint { .. } | .Build { .. } => true
+        .Test { req } => !req.last
+        _ => false
+    }
+}
+
 priv fn drive_run_parsed(mut disk: blood.drive_core.Disk, inv: CliInvocation, identity: blood.emit.BinaryIdentity, route: DriveRoute) -> blood.diag.Rendered needs { std.os.Libc } {
     let live = disk.is_system()
     let tel = blood.diag.CallTelemetry.begin(inv.argv, inv.verb, inv.db, inv.branch, live)
@@ -612,6 +620,11 @@ priv fn drive_run_parsed(mut disk: blood.drive_core.Disk, inv: CliInvocation, id
         return refusal
     }
     blood.drive_core.finish_span(mut prof, sp_open)
+    // Wait before dispatch takes any store locks. Metadata and preflight refusals stay cheap.
+    let admission = if live && cli_needs_admission(inv.cmd) {
+        blood.drive_core.jobserver_admit_command(inv.jobserver)
+    } else { blood.drive_core.CommandAdmission.inactive() }
+    defer blood.drive_core.jobserver_leave_command(mut admission)
     let result = match route {
         DriveRoute.K2Test => dispatch_test_plan_k2(inv, identity, mut prof)
         DriveRoute.K2Query => dispatch_query_v2(inv, identity, mut prof, mut tel)

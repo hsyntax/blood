@@ -373,10 +373,11 @@ pub fn host_ram_gib() -> Option<u64> {
     Option.None
 }
 
-/// Raw explicit job-count override from `BLOOD_JOBS` (trimmed). Empty when unset.
+/// The current command's grant, else the trimmed `BLOOD_JOBS` override. Empty when unset.
 /// Use `BLOOD_JOBS` for compiler worker overrides and `BLOOD_THREADS` (`std/rt_buf.blood`) for
 /// the runtime `PoolTasks` cap; `BLOOD_WORKERS` is ignored.
 pub fn env_jobs_raw() -> str needs { std.os.Libc } {
+    if js_command_width() is .Some(width) && width > 0u64 { return "$width" }
     std.text.trim(env_text("BLOOD_JOBS"))
 }
 
@@ -397,7 +398,7 @@ pub fn parse_jobs_override(raw: str) -> Option<u64> {
     }
 }
 
-/// Explicit job count from `BLOOD_JOBS`.
+/// Effective job count from command admission or `BLOOD_JOBS`.
 pub fn env_jobs() -> Option<u64> needs { std.os.Libc } {
     parse_jobs_override(env_jobs_raw())
 }

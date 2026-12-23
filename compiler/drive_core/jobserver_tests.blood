@@ -309,6 +309,84 @@ test "jobserver: jobserver_open honors BLOOD_JOBSERVER, BLOOD_JOBSERVER_SLOTS, a
     }
 }
 
+test "jobserver: command admission waits for one real slot and accepts a partial grant" {
+    if std.os.target() is .Wasm { return }
+    provide { std.os.Libc } {
+        let base = std.os.temp_dir(js_test_temp_root(), "blood_js_wait")?
+        defer { let _ = try std.os.remove_all(base.clone()) }
+        let pool = jobserver_open_in(std.path.join(base, "slots"), 2u64)
+        defer jobserver_close(pool)
+        assert pool.active
+        let busy = jobserver_acquire(pool, 2u64)
+        defer jobserver_release(mut busy)
+        assert busy.fds.len() == 2
+        let pauses = 0u64
+        let grant = js_wait_for_command(pool, 2u64, || {
+            pauses += 1
+            assert pauses == 1
+            jobserver_release_fd(jobserver_take_fd(mut busy, 0u64))
+        })
+        assert pauses == 1 && grant.active && grant.fds.len() == 1
+        assert jobserver_try_acquire_fd(pool) is .Busy
+        jobserver_release(mut grant)
+        let next = js_wait_for_command(pool, 1u64, || { assert false })
+        assert next.fds.len() == 1
+        jobserver_release(mut next)
+        let disabled = js_wait_for_command(js_inactive(), 4u64, || { assert false })
+        assert !disabled.active && disabled.width(4u64) == 4
+    }
+}
+
+test "jobserver: command admission shares a budget with batches and nested commands" {
+    if std.os.target() is .Wasm { return }
+    provide { std.os.Libc, std.sys.SystemEnv } {
+        let base = std.os.temp_dir(js_test_temp_root(), "blood_js_cmd")?
+        defer { let _ = try std.os.remove_all(base.clone()) }
+        let dir = std.path.join(base, "slots")
+        let names = ["BLOOD_JOBSERVER", "BLOOD_JOBSERVER_SLOTS", "BLOOD_JOBS", JS_COMMAND_ENV]
+        let saved = [std.sys.Env.var(name) for name in names]
+        defer {
+            for i in 0..names.len() {
+                if saved[i] is .Some(value) { host_setenv(names[i], value) }
+                else { host_unsetenv(names[i]) }
+            }
+        }
+        host_setenv("BLOOD_JOBSERVER", dir)
+        host_setenv("BLOOD_JOBS", "4")
+        host_unsetenv("BLOOD_JOBSERVER_SLOTS")
+        host_unsetenv(JS_COMMAND_ENV)
+        assert js_default_slots(0) == 1 && js_default_slots(1) == 1
+        assert js_default_slots(8) == 7 && js_default_slots(96) == JOBSERVER_MAX_SLOTS
+        let auto = jobserver_admit_command(.Inherit)
+        assert auto.lease.active && auto.lease.fds.len() > 0 && auto.lease.fds.len() <= 4
+        jobserver_leave_command(mut auto)
+        let disabled = jobserver_admit_command(.Off)
+        assert !jobserver_open(2).active && query_jobs() == 4
+        jobserver_leave_command(mut disabled)
+        host_setenv("BLOOD_JOBSERVER_SLOTS", "2")
+        let pool = jobserver_open_in(dir, 2u64)
+        defer jobserver_close(pool)
+        let fixed = jobserver_admit_command(.Slots(1))
+        assert fixed.lease.fds.len() == 1 && query_jobs() == 1
+        jobserver_leave_command(mut fixed)
+        let outer = jobserver_admit_command(.Inherit)
+        defer jobserver_leave_command(mut outer)
+        assert outer.lease.fds.len() == 2 && jobserver_try_acquire_fd(pool) is .Busy
+        assert query_jobs() == 2 && llvm_jobs() == 2 && !jobserver_open(3u64).active
+        // Simulate a child inheriting a different PID, with every slot held by its parent.
+        host_setenv(JS_COMMAND_ENV, "9999999999:2")
+        let child = jobserver_admit_command(.Inherit)
+        assert child.lease.fds.is_empty() && query_jobs() == 1 && llvm_jobs() == 1
+        jobserver_leave_command(mut child)
+        assert env_text(JS_COMMAND_ENV) == "9999999999:2"
+        jobserver_leave_command(mut outer)
+        assert env_text(JS_COMMAND_ENV) == "" && query_jobs() == 4
+        let after = jobserver_acquire(pool, 2u64)
+        assert after.fds.len() == 2
+        jobserver_release(mut after)
+    }
+}
+
 test "jobserver: SIGKILL on separate holder process releases slot immediately (zero token leak)" {
     if std.os.target() is .Wasm || std.os.target() is .Windows { return }
     provide { std.os.Libc, std.sys.SystemProcess } {
