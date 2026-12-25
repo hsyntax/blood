@@ -1,5 +1,9 @@
 namespace blood.check;
 
+/// Why a refined field default's literal could not be proved.
+priv const FIELD_DEFAULT_REFINE_MSG: str =
+    "the checker cannot prove this literal satisfies the field's refinement"
+
 pub fn stage_default(env: Env, mut s: State, field: blood.DefField, signed: blood.SigField) fails { blood.Rejected, blood.Unsupported } {
     if field.default is Option.Some(value) {
         let is_field = env.d.kind is blood.DefKind.Struct | blood.DefKind.Enum
@@ -7,19 +11,35 @@ pub fn stage_default(env: Env, mut s: State, field: blood.DefField, signed: bloo
         if e.id != value.id { visit_expr(mut s, value)? }
         let t = annotation(env, mut s, field.ty, site(e))?
         let from = stage_mark(s)
+        let patch_from = s.elab.patches.len()
         if e.id < env.d.exprs.len() { v_at(mut s, e.id.to_u32()) }
         try {
             s.elab.managed = true
             try {
                 let n = expr(env, mut s, Request { expr: e, scope: [], ctx: checking(t, .Field { site: site(e) }) })?
                 if !node_open(mut s, n)? {
-                    // Prove bare literals and the constructor arguments we sign in their place.
-                    // A suffixed literal keeps its ordinary refinement check, including signed bases.
-                    if is_field && (scalar_bare(env, e) || e.id != value.id) && refine_base(env, mut s, t, site(e))? is .Some(_) {
-                        n = range_prove(env, mut s, n, t, e)? ?? fail reject(site(e), .TypeMismatch, [
-                            .Word { text: "the checker cannot prove this literal satisfies the field's refinement" },
-                            scalar_arg(s.b.g.types, t), scalar_arg(s.b.g.types, v_ty(s, n)),
-                        ])
+                    // Prove literals and the constructor arguments we sign in their place. Signed
+                    // literals use this field-only proof, not ordinary signed CFG refinement.
+                    let proved: Option<u32> = if is_field {
+                        field_default_prove(env, mut s, n, t, e)?
+                    } else {
+                        .None
+                    }
+                    if proved is .Some(proved_val) {
+                        n = proved_val
+                    } else if is_field
+                        && (scalar_bare(env, e) || e.id != value.id)
+                        && refine_base(env, mut s, t, site(e))? is .Some(_)
+                    {
+                        n = range_prove(env, mut s, n, t, e)? ?? fail reject(
+                            site(e),
+                            .TypeMismatch,
+                            [
+                                .Word { text: FIELD_DEFAULT_REFINE_MSG },
+                                scalar_arg(s.b.g.types, t),
+                                scalar_arg(s.b.g.types, v_ty(s, n)),
+                            ],
+                        )
                     } else {
                         n = refine_read(env, mut s, n, t, .View, e)?
                     }
@@ -44,6 +64,15 @@ pub fn stage_default(env: Env, mut s: State, field: blood.DefField, signed: bloo
             let at = stage_expr_site(env.d, e)
             stage_constant(s, from, at)?
             if signed.has_default { fail missing(at, blood.Construct.FieldDefault) }
+        } else {
+            // A `[]` lowered only by `list_collection_call` (e.g. nested inside `.Some([])` or
+            // `Inner { m: [] }`) was signed as `SigValue.List` without a constructor slot, so
+            // `agg_default_list` cannot materialize it at callers. Refuse it at the declaration.
+            for pi in patch_from..s.elab.patches.len() {
+                if s.elab.patches[pi] is .Collection { expr: eid, .. } {
+                    fail missing(stage_expr_site(env.d, std.meta.Expr { id: eid.to_u64() }), .FieldDefault)
+                }
+            }
         }
     }
 }
@@ -310,7 +339,9 @@ priv fn check_pending_with_sig(move d: blood.Draft, move env: blood.Sigs, move o
                 if ie.id < ctx.d.exprs.len() { v_at(mut s, ie.id.to_u32()) }
                 if stage_is_unit_fn(ctx, s) && (func.pre.len() != 0 || func.post.len() != 0) {
                     try { requires_body(ctx, mut s, func)? } catch {
-                        blood.Rejected { diags } => fail blood.Rejected { diags: stage_enrich_unit_return_diags(ctx.d, func.body, diags) },
+                        blood.Rejected { diags } => fail blood.Rejected {
+                            diags: stage_enrich_unit_return_diags(ctx, func.body, diags),
+                        },
                         _ => ?,
                     }
                 } else {
