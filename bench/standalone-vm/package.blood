@@ -1,0 +1,8 @@
+/// An example embedding Bloodlet with one typed host function.
+Package {
+    name: "vm_example"
+    src: "."
+    entry: "vm_example.main"
+    caps: [.Stdio]
+    deps: [Dep { name: "vm", caps: [] }]
+}

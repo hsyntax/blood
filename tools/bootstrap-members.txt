@@ -7,3 +7,4 @@ pkg/binfmt
 pkg/core
 pkg/diff
 pkg/verify
+pkg/vm

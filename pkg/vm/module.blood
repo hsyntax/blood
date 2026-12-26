@@ -1,0 +1,110 @@
+namespace vm;
+
+@derive(Copy)
+priv enum Instruction {
+    Literal { dst: u64, slot: u64 }
+    Unary { op: u8, dst: u64, src: u64 }
+    Binary { op: u8, dst: u64, lhs: u64, rhs: u64 }
+    Put { dst: u64, obj: u64, key: u64, item: u64 }
+    Call { host: bool, dst: u64, callee: u64, start: u64, count: u64 }
+    Return { src: u64 }
+    Jump { block: u64 }
+    Branch { cond: u64, yes: u64, no: u64 }
+    Trap
+}
+
+priv struct Routine {
+    priv params: u64
+    priv registers: u64
+    priv blocks: Vec<u64>
+}
+
+/// Owns the decoded module, including all strings. Reusable across executions and hosts.
+pub struct Module {
+    priv entry: u64
+    priv routines: Vec<Routine>
+    priv code: Vec<Instruction>
+    priv arguments: Vec<u8>
+    priv constants: Vec<Value>
+    priv imports: Vec<Import>
+}
+
+priv fn literal(op: u8, mut r: std.bytes.Reader) -> Value fails { Fault } {
+    match op {
+        OP_CONST => .U64(r.u64_le() ?? fail .Invalid)
+        OP_BOOL => .Bool(r.bool() ?? fail .Invalid)
+        OP_TEXT => {
+            let size = r.u32_le() ?? fail .Invalid
+            .Text(utf8(mut r, size.to_u64())?)
+        }
+        OP_LIST => .List([])
+        OP_DICT => .Dict(Map.new())
+        _ => fail .Invalid
+    }
+}
+
+priv fn instruction(mut r: std.bytes.Reader, regs: u64, blocks: u64, functions: u64, mut m: Module) -> Instruction fails { Fault } {
+    let op = byte(mut r)?
+    match op {
+        OP_RET => .Return { src: index(mut r, regs)? }
+        OP_JUMP => .Jump { block: index(mut r, blocks)? }
+        OP_BRANCH => .Branch { cond: index(mut r, regs)?, yes: index(mut r, blocks)?, no: index(mut r, blocks)? }
+        OP_TRAP => .Trap
+        OP_CONST | OP_BOOL | OP_TEXT | OP_LIST | OP_DICT => {
+            let dst = index(mut r, regs)?
+            let slot = m.constants.len()
+            m.constants.push(literal(op, mut r)?)
+            .Literal { dst, slot }
+        }
+        OP_COPY | OP_LEN => .Unary { op, dst: index(mut r, regs)?, src: index(mut r, regs)? }
+        OP_PUT => .Put { dst: index(mut r, regs)?, obj: index(mut r, regs)?, key: index(mut r, regs)?, item: index(mut r, regs)? }
+        OP_CALL | OP_HOST => {
+            let dst = index(mut r, regs)?
+            let host = op == OP_HOST
+            let callee = index(mut r, if host { m.imports.len() } else { functions })?
+            let n = byte(mut r)?.to_u64()
+            let start = m.arguments.len()
+            for _ in 0..n { m.arguments.push(index(mut r, regs)?.to_u8()) }
+            .Call { host, dst, callee, start, count: n }
+        }
+        _ => {
+            if !(op >= OP_ADD && op <= OP_WRAP_MUL) && op != OP_CONCAT && op != OP_PUSH && op != OP_GET && op != OP_HAS { fail .Invalid }
+            .Binary { op, dst: index(mut r, regs)?, lhs: index(mut r, regs)?, rhs: index(mut r, regs)? }
+        }
+    }
+}
+
+/// Decode the complete stream, checking operand indices and arity even in dead blocks.
+pub fn load(bytes: [u8]) -> Module fails { Fault } {
+    if bytes.len() > MAX_BYTES { fail .Limit }
+    let r = std.bytes.Reader.new(bytes)
+    if (r.u32_le() ?? 0) != MAGIC { fail .Invalid }
+    let n = byte(mut r)?.to_u64()
+    let entry = index(mut r, n)?
+    let m = Module { entry, routines: [], code: [], arguments: [], constants: [], imports: read_imports(mut r)? }
+    for _ in 0..n {
+        let params = byte(mut r)?.to_u64()
+        let regs = byte(mut r)?.to_u64()
+        let count = byte(mut r)?.to_u64()
+        if params > regs || count == 0 { fail .Invalid }
+        let blocks: Vec<u64> = []
+        for _ in 0..count {
+            blocks.push(m.code.len())
+            loop {
+                if m.code.len() >= 65_536 { fail .Limit }
+                let inst = instruction(mut r, regs, count, n, mut m)?
+                m.code.push(inst)
+                if inst is .Return | .Jump | .Branch | .Trap { break }
+            }
+        }
+        m.routines.push(Routine { params, registers: regs, blocks })
+    }
+    if !r.is_empty() || m.routines[entry].params != 0 { fail .Invalid }
+    for inst in m.code {
+        if inst is .Call { host, callee, count, .. } {
+            let expected = if host { m.imports[callee].params.len() } else { m.routines[callee].params }
+            if count != expected { fail .Invalid }
+        }
+    }
+    m
+}

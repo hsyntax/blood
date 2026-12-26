@@ -1,0 +1,118 @@
+namespace blood.vm_probe;
+
+priv const TEXT_STD: str = """
+namespace std.text;
+pub fn std.text.len(s: str) -> u64 = @intrinsic("str_len");
+pub fn std.text.concat(a: str, b: str) -> str = @intrinsic("str_concat");
+pub fn std.text.push(mut s: str, x: str) = @intrinsic("str_push");
+"""
+
+/// The helpers a linked module must carry before its native code may hold a `str`. The
+/// evaluator and the VM never call them, so their answers are wrong on purpose.
+priv const TEXT_RT: str = """
+namespace std.rt;
+fn buf_flush() {}
+fn buf_free_sized(p: u64, size: u64, align: u64) {}
+fn str_clone_val(data: u64, len: u64, cap: u64) -> (u64, u64, u64) { (0u64, 0u64, 0u64) }
+fn str_free_val(data: u64, cap: u64) {}
+fn str_equal(a: str, b: str) -> bool { false }
+fn str_join(a: str, b: str, site: u64) -> str { "" }
+fn str_push_bytes(place: u64, q: u64, n: u64, site: u64) -> str { "" }
+fn str_push_slow_place(place: u64, q: u64, n: u64, site: u64) -> str { "" }
+"""
+
+/// What the full evaluator answers, for the VM to agree with.
+priv fn reference(m: compiler.BirModule) -> blood.eval.Val fails { blood.eval.Gap, blood.eval.Trap } {
+    let heap = blood.eval.heap_new()
+    let how = blood.eval.EvalRun { budget: blood.eval.Budget { max_steps: 1_000_000 } }
+    let answer = blood.eval.eval_run(m, m.entry, [], mut heap, move how)?
+    answer.value.clone()
+}
+
+priv fn run_lowered(m: compiler.BirModule) -> vm.Value fails { blood.eval.Gap, vm.Fault } {
+    let bytes = lower(m)?
+    vm.load(bytes.view_of())?.execute(1_000)?
+}
+
+/// Emit a real compiled module as hex so the standalone runner can consume it outside the store.
+test "standalone VM executes linked BIR" {
+    let source = "namespace app; priv fn calculate(price: u64, quantity: u64) -> u64 { price * quantity + 10 } pub fn entry() -> u64 { calculate(100, 5) }"
+    let m = blood.check.check_k2_link([], source, "app.entry")?
+    let frames: Vec<Vec<u8>> = []
+    for f in m.functions {
+        frames.push(blood.link.write_function(f.function, mut m.strings, compiler.WIRE_VERSION)?)
+    }
+    let wire = compiler.BirWire {
+        target: blood.drive_core.host_target_triple(), entry_abi: .Report, arena_capacity_bytes: 0,
+        unchecked_bounds: false, module: move m, library: .None,
+    }
+    let bytes = blood.link.write_module(move wire, move frames, compiler.WIRE_VERSION)?
+    let decoded = compiler.decode_version(bytes.view_of(), compiler.WIRE_VERSION)?
+    assert execute(decoded.module)? == 510
+    let compact = lower(decoded.module)?
+    let program = vm.load(compact.view_of())?
+    assert program.execute(100)? is .U64(510)
+    assert program.execute(100)? is .U64(510)
+    provide { std.sys.SystemStdio } {
+        std.sys.Stdio.write_out("vm-fixture ${std.enc.hex_str(bytes.view_of())}\n")?
+    }
+}
+
+test "scalar lowering preserves calls and both sides of a conditional" {
+    let source = "namespace app; priv fn cost(n: u64) -> u64 { if n < 10 { n + 1 } else { n * 2 } } pub fn entry() -> u64 { cost(4) + cost(11) }"
+    let m = blood.check.check_k2_link([], source, "app.entry")?
+    assert execute(m)? == 27
+    assert run_lowered(m)? is .U64(27)
+}
+
+test "lowering keeps bool results apart from integers" {
+    let source = "namespace app; priv fn small(n: u64) -> bool { n < 10 } pub fn entry() -> bool { small(4) == !small(11) }"
+    let m = blood.check.check_k2_link([], source, "app.entry")?
+    assert reference(m)? is blood.eval.Val.Bool { b: true }
+    assert run_lowered(m)? is .Bool(true)
+}
+
+test "lowering carries a str constant to the result" {
+    let source = "namespace app; pub fn entry() -> str { \"héllo, a literal past inline storage\" }"
+    let m = blood.check.check_k2_link([("rt.blood", TEXT_RT)], source, "app.entry")?
+    let want = "héllo, a literal past inline storage"
+    assert reference(m)? is blood.eval.Val.Str { s, .. } && s == want
+    assert run_lowered(m)? is .Text(text) && text == want
+}
+
+test "lowering joins, measures and compares str values across calls" {
+    let source = """
+namespace app;
+priv fn wrap(a: str, b: str) -> str {
+    let out = if a == b { std.text.concat("[", "same") } else { std.text.concat("<", b) }
+    std.text.push(mut out, ">")
+    out
+}
+pub fn entry() -> str {
+    let tail = wrap("x", "x")
+    if std.text.len(tail) == 6 { std.text.concat(wrap("left", "right"), tail) } else { std.text.concat("wrong ", "length") }
+}
+"""
+    let m = blood.check.check_k2_link([("text.blood", TEXT_STD), ("rt.blood", TEXT_RT)], source, "app.entry")?
+    let want = "<right>[same>"
+    assert reference(m)? is blood.eval.Val.Str { s, .. } && s == want
+    assert run_lowered(m)? is .Text(text) && text == want
+}
+
+test "scalar lowering refuses a reachable unsupported operation" {
+    let source = "namespace app; priv fn bits(n: u64) -> u64 { n ^ 7 } pub fn entry() -> u64 { bits(8) }"
+    let m = blood.check.check_k2_link([], source, "app.entry")?
+    assert execute(m)? == 15
+    assert (try lower(m)) is .Err
+}
+
+test "lowering refuses values and parameters the VM cannot hold" {
+    let narrow = "namespace app; priv fn keep(n: u32) -> u32 { n } pub fn entry() -> u64 { if keep(7) == 7 { 1 } else { 0 } }"
+    let pair = "namespace app; priv fn both(n: u64) -> (u64, u64) { (n, 1) } pub fn entry() -> u64 { let p = both(0); p.1 }"
+    let inout = "namespace app; priv fn bump(mut n: u64) { n = n + 1 } pub fn entry() -> u64 { let n: u64 = 0; bump(mut n); n }"
+    for source in [narrow, pair, inout] {
+        let m = blood.check.check_k2_link([], source, "app.entry")?
+        assert execute(m)? == 1
+        assert (try lower(m)) is .Err
+    }
+}

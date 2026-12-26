@@ -1,0 +1,73 @@
+namespace vm;
+
+priv fn run(bytes: [u8], steps: u64) -> u64 fails { Fault } {
+    let .U64(n) = load(bytes)?.execute(steps)? else { fail .Type }
+    n
+}
+
+priv fn sample_run(body: [u8], steps: u64) -> u64 fails { Fault } {
+    let b = std.bytes.Bytes.new()
+    header(mut b, 1, 0, [])?
+    b.push_bytes(body)
+    run(b.view_of(), steps)?
+}
+
+priv fn sample_binary(op: u8, lhs: u64, rhs: u64) -> u64 fails { Fault } {
+    let b = std.bytes.Bytes.new()
+    b.push_bytes([0, 2, 1, OP_CONST, 0])
+    b.push_u64_le(lhs)
+    b.push_bytes([OP_CONST, 1])
+    b.push_u64_le(rhs)
+    b.push_bytes([op, 0, 0, 1, OP_RET, 0])
+    sample_run(b.view_of(), 100)?
+}
+
+test "compact VM distinguishes checked arithmetic from wrapping arithmetic" {
+    assert (try sample_binary(OP_ADD, std.u64.MAX, 1)) is .Err(.Trap)
+    assert (try sample_binary(OP_SUB, 0, 1)) is .Err(.Trap)
+    assert (try sample_binary(OP_MUL, std.u64.MAX, 2)) is .Err(.Trap)
+    assert (try sample_binary(OP_DIV, 1, 0)) is .Err(.Trap)
+    assert (try sample_binary(OP_REM, 1, 0)) is .Err(.Trap)
+    assert sample_binary(OP_DIV, 7, 2)? == 3
+    assert sample_binary(OP_REM, 7, 2)? == 1
+    assert sample_binary(OP_WRAP_ADD, std.u64.MAX, 1)? == 0
+    assert sample_binary(OP_WRAP_SUB, 0, 1)? == std.u64.MAX
+    assert sample_binary(OP_WRAP_MUL, std.u64.MAX, 2)? == std.u64.MAX - 1
+}
+
+test "compact VM loops in a callee, preserves caller registers and charges nested steps" {
+    let b = std.bytes.Bytes.new()
+    header(mut b, 2, 1, [])?
+    // Function 0 counts its parameter down to zero, then returns one.
+    b.push_bytes([1, 3, 3, OP_CONST, 1])
+    b.push_u64_le(1)
+    b.push_bytes([OP_JUMP, 1, OP_SUB, 0, 0, 1, OP_GE, 2, 0, 1, OP_BRANCH, 2, 1, 2, OP_RET, 1])
+    // Function 1 adds the caller's original parameter to the result.
+    b.push_bytes([0, 2, 1, OP_CONST, 0])
+    b.push_u64_le(5)
+    b.push_bytes([OP_CALL, 1, 0, 1, 0, OP_ADD, 0, 1, 0, OP_RET, 0])
+    assert run(b.view_of(), 100)? == 6
+    assert (try run(b.view_of(), 10)) is .Err(.Limit)
+    for n in 0..b.len() {
+        assert (try run(b.view_of()[0..n], 100)) is .Err(.Invalid)
+    }
+    b.push_byte(0)
+    assert (try run(b.view_of(), 100)) is .Err(.Invalid)
+}
+
+test "compact VM bounds calls and jumps and reports explicit traps" {
+    assert (try sample_run([0, 1, 1, OP_CALL, 0, 0, 0, OP_RET, 0], 1000)) is .Err(.Limit)
+    assert (try sample_run([0, 1, 1, OP_JUMP, 0], 10)) is .Err(.Limit)
+    assert (try sample_run([0, 1, 1, OP_TRAP], 10)) is .Err(.Trap)
+}
+
+test "compact VM rejects bad opcodes, indices, entry parameters and call arity" {
+    assert (try sample_run([0, 1, 1, OP_RET, 0], 10)) is .Err(.Invalid)
+    assert (try sample_run([0, 1, 1, OP_CONST, 0, 0, 0, 0, 0, 0, 0, 0, 0, OP_BRANCH, 0, 0, 0], 10)) is .Err(.Type)
+    assert (try sample_run([0, 1, 1, 255], 10)) is .Err(.Invalid)
+    assert (try sample_run([0, 1, 1, OP_RET, 1], 10)) is .Err(.Invalid)
+    assert (try sample_run([0, 1, 1, OP_JUMP, 1], 10)) is .Err(.Invalid)
+    assert (try sample_run([1, 1, 1, OP_RET, 0], 10)) is .Err(.Invalid)
+    assert (try sample_run([0, 1, 1, OP_CALL, 0, 1, 0, OP_RET, 0], 10)) is .Err(.Invalid)
+    assert (try sample_run([0, 1, 1, OP_CALL, 0, 0, 1, 0, OP_RET, 0], 10)) is .Err(.Invalid)
+}

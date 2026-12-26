@@ -1,0 +1,32 @@
+namespace vm_example;
+
+priv fn evaluate(bytes: [u8]) -> str fails { vm.Fault } {
+    let program = vm.load(bytes)?
+    let host = Greeter {}
+    match program.execute_with(mut host, vm.Limits {})? {
+        .U64(n) => "$n"
+        .Bool(b) => if b { "true" } else { "false" }
+        .Text(s) => s.clone()
+        .List(items) => "list (${items.len()} entries)"
+        .Dict(entries) => "dict (${entries.len()} entries)"
+    }
+}
+
+/// Empty stdin selects the built-in example. Otherwise run one bytecode module.
+pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let input = std.bytes.Bytes.new()
+    while std.sys.Stdio.read_in(mut input)? > 0 {
+        if input.len() > vm.MAX_BYTES { return 3 }
+    }
+    if input.is_empty() { input = demo() ?? return 2 }
+    let result = evaluate(input.view_of()) catch {
+        vm.Fault.Invalid => { std.sys.Stdio.eprintln("invalid bytecode"); return 2 }
+        vm.Fault.Limit => { std.sys.Stdio.eprintln("VM limit exceeded"); return 3 }
+        vm.Fault.Trap => { std.sys.Stdio.eprintln("VM trap"); return 4 }
+        vm.Fault.Type => { std.sys.Stdio.eprintln("type mismatch"); return 5 }
+        vm.Fault.MissingHost => { std.sys.Stdio.eprintln("unknown host import"); return 6 }
+        vm.Fault.Host => { std.sys.Stdio.eprintln("host call failed"); return 7 }
+    }
+    std.sys.Stdio.write_out("$result\n")?
+    0
+}
