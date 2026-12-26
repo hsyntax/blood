@@ -1,0 +1,103 @@
+namespace vm;
+
+@derive(Copy)
+priv struct Greeting { priv calls: u64 = 0 }
+
+impl Host for Greeting {
+    fn signature(host: Self, name: str) -> Option<Import> {
+        match name {
+            "greet" => .Some(greetings())
+            "wrap" => .Some(Import { name: "wrap", params: [.Dict], result: .List })
+            _ => .None
+        }
+    }
+
+    fn call(mut host: Self, name: str, args: Vec<Value>) -> Value fails { Fault } {
+        if name == "wrap" {
+            host.calls += 1
+            return .List([args[0].clone()])
+        }
+        let .Text(person) = args[0] else { fail .Host }
+        host.calls += 1
+        .Text("Hello, $person")
+    }
+}
+
+test "all imports bind before the first call and collections cross both ways" {
+    let host = Greeting {}
+    for missing in [true, false] {
+        let imports: Vec<Import> = [Import { name: "wrap", params: [.Dict], result: .List }]
+        if missing { imports.push(Import { name: "absent", params: [], result: .Bool }) }
+        let b = std.bytes.Bytes.new()
+        header(mut b, 1, 0, imports)?
+        b.push_bytes([0, 3, 1, OP_LIST, 0, OP_BOOL, 1, 1, OP_PUSH, 0, 0, 1])
+        text(mut b, 1, "flags")?
+        b.push_bytes([OP_DICT, 2, OP_PUT, 2, 2, 1, 0, OP_HOST, 2, 0, 1, 2])
+        b.push_bytes([OP_CONST, 0])
+        b.push_u64_le(0)
+        b.push_bytes([OP_GET, 2, 2, 0, OP_GET, 2, 2, 1, OP_GET, 2, 2, 0, OP_RET, 2])
+        let program = load(b.view_of())?
+        if missing {
+            assert (try program.execute_with(mut host, Limits {})) is .Err(.MissingHost)
+            assert host.calls == 0
+        } else {
+            assert program.execute_with(mut host, Limits {})? is .Bool(true)
+            assert host.calls == 1
+        }
+    }
+}
+
+priv fn greetings() -> Import {
+    Import { name: "greet", params: [.Text], result: .Text }
+}
+
+test "loaded strings and collections cross the host boundary and survive buffer disposal" {
+    let b = std.bytes.Bytes.new()
+    header(mut b, 1, 0, [greetings()])?
+    b.push_bytes([0, 7, 1])
+    text(mut b, 0, "Zoë")?
+    text(mut b, 1, "!")?
+    text(mut b, 2, "name")?
+    b.push_bytes([OP_DICT, 3, OP_PUT, 3, 3, 2, 0, OP_HAS, 4, 3, 2, OP_GET, 0, 3, 2])
+    b.push_bytes([OP_HOST, 5, 0, 1, 0, OP_CONCAT, 5, 5, 1, OP_LIST, 6, OP_PUSH, 6, 6, 5])
+    b.push_bytes([OP_LEN, 0, 5, OP_PUSH, 6, 6, 0, OP_PUSH, 6, 6, 4, OP_RET, 6])
+    let m = load(b.view_of())?
+    b.clear()
+    assert (try m.execute(100)) is .Err(.MissingHost)
+    let host = Greeting {}
+    for _ in 0..2 {
+        let .List(values) = m.execute_with(mut host, Limits {})? else { fail Fault.Type }
+        assert values.len() == 3
+        assert values[0] is .Text(s) && s == "Hello, Zoë!"
+        assert values[1] is .U64(n) && n == 12
+        assert values[2] is .Bool(yes) && yes
+    }
+    assert host.calls == 2
+    assert (try m.execute_with(mut host, Limits { values: 2 })) is .Err(.Limit)
+    assert host.calls == 2
+}
+
+test "wrong host argument types never reach the callback" {
+    let b = std.bytes.Bytes.new()
+    header(mut b, 1, 0, [greetings()])?
+    b.push_bytes([0, 1, 1, OP_BOOL, 0, 1, OP_HOST, 0, 0, 1, 0, OP_RET, 0])
+    let m = load(b.view_of())?
+    let host = Greeting {}
+    assert (try m.execute_with(mut host, Limits {})) is .Err(.Type)
+    assert host.calls == 0
+}
+
+test "loader rejects bad UTF-8, literal lengths, duplicate imports and invalid host calls" {
+    let b = std.bytes.Bytes.new()
+    header(mut b, 1, 0, [greetings(), greetings()])?
+    b.push_bytes([0, 1, 1, OP_TRAP])
+    assert (try load(b.view_of())) is .Err(.Invalid)
+    b.clear()
+    header(mut b, 1, 0, [greetings()])?
+    b.push_bytes([0, 1, 1, OP_HOST, 0, 0, 0, OP_RET, 0])
+    assert (try load(b.view_of())) is .Err(.Invalid)
+    assert (try sample_run([0, 1, 1, OP_HOST, 0, 0, 0, OP_RET, 0], 10)) is .Err(.Invalid)
+    assert (try sample_run([0, 1, 1, OP_TEXT, 0, 1, 0, 0, 0, 255, OP_RET, 0], 10)) is .Err(.Invalid)
+    assert (try sample_run([0, 1, 1, OP_TEXT, 0, 99, 0, 0, 0, OP_RET, 0], 10)) is .Err(.Invalid)
+    assert (try sample_run([0, 1, 1, OP_BOOL, 0, 2, OP_RET, 0], 10)) is .Err(.Invalid)
+}

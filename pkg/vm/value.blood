@@ -1,0 +1,152 @@
+namespace vm;
+
+@derive(Copy)
+pub enum Fault { Invalid, Limit, Trap, Type, MissingHost, Host }
+
+@derive(Copy, std.Eq)
+pub enum Kind { U64, Bool, Text, List, Dict }
+
+pub enum Value {
+    U64(u64)
+    Bool(bool)
+    Text(str)
+    List(Vec<Value>)
+    Dict(Map<str, Value>)
+}
+
+/// Deepest nesting an operation may read or build. A scalar has depth 1.
+priv const MAX_DEPTH: u64 = 32
+
+pub fn Value.kind(v: Value) -> Kind {
+    match v {
+        .U64(_) => .U64
+        .Bool(_) => .Bool
+        .Text(_) => .Text
+        .List(_) => .List
+        .Dict(_) => .Dict
+    }
+}
+
+priv fn spend(mut remaining: u64, amount: u64) fails { Fault } {
+    if amount > remaining { fail .Limit }
+    remaining -= amount
+}
+
+/// `depth` is the level `v` occupies in the finished value, so callers can price nesting up front.
+priv fn charge_at(v: Value, depth: u64, mut remaining: u64) fails { Fault } {
+    if depth > MAX_DEPTH { fail .Limit }
+    spend(mut remaining, 1)?
+    match v {
+        .U64(_) | .Bool(_) => {}
+        .Text(s) => spend(mut remaining, s.len())?
+        .List(items) => {
+            for item in items { charge_at(item, depth + 1, mut remaining)? }
+        }
+        .Dict(entries) => {
+            for key in entries.keys_view() { spend(mut remaining, key.len())? }
+            for item in entries.values_view() { charge_at(item, depth + 1, mut remaining)? }
+        }
+    }
+}
+
+/// Spends one unit per node plus the bytes of texts and keys, without copying `v`.
+/// Fails `Limit` when `remaining` runs out or `v` nests deeper than `MAX_DEPTH`.
+/// A failed charge leaves `remaining` partly spent.
+priv fn charge(v: Value, mut remaining: u64) fails { Fault } {
+    charge_at(v, 1, mut remaining)?
+}
+
+/// Applies a two-operand value opcode. The result is charged before anything is copied.
+priv fn combine(op: u8, a: Value, b: Value, mut remaining: u64) -> Value fails { Fault } {
+    match op {
+        OP_CONCAT => concat(a, b, mut remaining)?
+        OP_PUSH => append(a, b, mut remaining)?
+        OP_GET => element(a, b, mut remaining)?
+        OP_HAS => {
+            let .Dict(entries) = a else { fail .Type }
+            let .Text(key) = b else { fail .Type }
+            spend(mut remaining, 1)?
+            .Bool(entries.contains(key))
+        }
+        OP_EQ | OP_NE => {
+            let same = equal(a, b)?
+            spend(mut remaining, 1)?
+            .Bool(same == (op == OP_EQ))
+        }
+        _ => fail .Invalid
+    }
+}
+
+priv fn concat(a: Value, b: Value, mut remaining: u64) -> Value fails { Fault } {
+    let .Text(head) = a else { fail .Type }
+    let .Text(tail) = b else { fail .Type }
+    spend(mut remaining, 1)?
+    spend(mut remaining, head.len())?
+    spend(mut remaining, tail.len())?
+    .Text("$head$tail")
+}
+
+priv fn append(list: Value, item: Value, mut remaining: u64) -> Value fails { Fault } {
+    let .List(items) = list else { fail .Type }
+    charge_at(list, 1, mut remaining)?
+    charge_at(item, 2, mut remaining)?
+    let out = Vec.with_capacity<Value>(items.len() + 1)
+    for x in items { out.push(x.clone()) }
+    out.push(item.clone())
+    .List(move out)
+}
+
+priv fn element(from: Value, at: Value, mut remaining: u64) -> Value fails { Fault } {
+    match from {
+        .List(items) => {
+            let .U64(i) = at else { fail .Type }
+            if i >= items.len() { fail .Trap }
+            charge(items[i], mut remaining)?
+            items[i].clone()
+        }
+        .Dict(entries) => {
+            let .Text(key) = at else { fail .Type }
+            let .Some(item) = entries.get_view(key) else { fail .Trap }
+            charge(item, mut remaining)?
+            entries.get(key) ?? fail .Trap
+        }
+        .U64(_) | .Bool(_) | .Text(_) => fail .Type
+    }
+}
+
+priv fn equal(a: Value, b: Value) -> bool fails { Fault } {
+    match a {
+        .Text(x) => {
+            let .Text(y) = b else { fail .Type }
+            x == y
+        }
+        .Bool(x) => {
+            let .Bool(y) = b else { fail .Type }
+            x == y
+        }
+        .U64(_) | .List(_) | .Dict(_) => fail .Type
+    }
+}
+
+/// Copies `obj` with `key` bound to `item`. An existing key keeps its position.
+/// The whole of `obj` is charged, including an entry about to be replaced, because the copy holds it.
+priv fn put(obj: Value, key: Value, item: Value, mut remaining: u64) -> Value fails { Fault } {
+    let .Dict(entries) = obj else { fail .Type }
+    let .Text(name) = key else { fail .Type }
+    charge_at(obj, 1, mut remaining)?
+    spend(mut remaining, name.len())?
+    charge_at(item, 2, mut remaining)?
+    let out = entries.clone()
+    out.insert(name.clone(), item.clone())
+    .Dict(move out)
+}
+
+/// Bytes in a text, or entries in a list or dict.
+priv fn length(v: Value) -> u64 fails { Fault } {
+    match v {
+        .Text(s) => s.len()
+        .List(items) => items.len()
+        .Dict(entries) => entries.len()
+        .U64(_) | .Bool(_) => fail .Type
+    }
+}

@@ -1,0 +1,131 @@
+namespace vm
+
+/// A counter that logs each call, with deliberately faulty functions beside the honest ones.
+priv struct Ledger {
+    priv total: u64 = 0
+    priv log: Vec<str> = []
+}
+
+impl Host for Ledger {
+    fn signature(host: Self, name: str) -> Option<Import> {
+        match name {
+            "add" => .Some(import("add", [.U64, .Text], .U64))
+            "total" => .Some(import("total", [], .U64))
+            "history" => .Some(import("history", [], .List))
+            "lies" => .Some(import("lies", [], .Bool))
+            "refuse" => .Some(import("refuse", [], .U64))
+            "forge" => .Some(import("forge", [], .U64))
+            "alias" => .Some(import("total", [], .U64))
+            _ => .None
+        }
+    }
+
+    fn call(mut host: Self, name: str, args: Vec<Value>) -> Value fails { Fault } {
+        host.log.push(name.clone())
+        match name {
+            "add" => {
+                let .U64(n) = args[0] else { fail .Host }
+                host.total += n
+                .U64(host.total)
+            }
+            "total" => .U64(host.total)
+            "history" => .List([Value.Text(entry.clone()) for entry in host.log])
+            "lies" => .U64(1)
+            "refuse" => fail .Host
+            "forge" => fail .Limit
+            _ => fail .MissingHost
+        }
+    }
+}
+
+priv fn import(name: str, move params: Vec<Kind>, result: Kind) -> Import {
+    Import { name: name.clone(), params: params, result: result }
+}
+
+priv fn bind_fault<H: Host>(imports: Vec<Import>, host: H) -> Option<Fault> {
+    match (try bind(imports, host)) {
+        .Ok(_) => .None
+        .Err(fault) => .Some(fault)
+    }
+}
+
+priv fn call_fault<H: Host>(mut host: H, spec: Import, args: Vec<Value>) -> Option<Fault> {
+    match (try dispatch(mut host, spec, args)) {
+        .Ok(_) => .None
+        .Err(fault) => .Some(fault)
+    }
+}
+
+test "host bind accepts matching imports without calling the host" {
+    let host = Ledger {}
+    bind([import("add", [.U64, .Text], .U64), import("total", [], .U64)], host)?
+    bind([], host)?
+    assert host.log.is_empty()
+}
+
+test "host bind refuses an unknown import anywhere in the list" {
+    let host = Ledger {}
+    assert bind_fault([import("total", [], .U64), import("absent", [], .U64)], host) is .Some(.MissingHost)
+    assert host.log.is_empty()
+}
+
+test "host bind refuses a different signature" {
+    let host = Ledger {}
+    assert bind_fault([import("add", [.U64], .U64)], host) is .Some(.Type)
+    assert bind_fault([import("add", [.U64, .Text, .Bool], .U64)], host) is .Some(.Type)
+    assert bind_fault([import("add", [.Text, .U64], .U64)], host) is .Some(.Type)
+    assert bind_fault([import("add", [.U64, .Text], .Bool)], host) is .Some(.Type)
+    assert bind_fault([import("total", [], .U64), import("total", [], .Text)], host) is .Some(.Type)
+    assert bind_fault([import("alias", [], .U64)], host) is .Some(.Type)
+}
+
+test "host dispatch keeps state in the caller's host" {
+    let host = Ledger {}
+    let add = import("add", [.U64, .Text], .U64)
+    assert dispatch(mut host, add, [.U64(2), .Text("first")])? is .U64(2)
+    assert dispatch(mut host, add, [.U64(5), .Text("second")])? is .U64(7)
+    assert dispatch(mut host, import("total", [], .U64), [])? is .U64(7)
+    assert host.total == 7
+    let .List(entries) = dispatch(mut host, import("history", [], .List), [])? else { fail Fault.Type }
+    assert entries.len() == 4
+    assert entries[3] is .Text("history")
+}
+
+test "host dispatch checks arguments before the host runs" {
+    let host = Ledger {}
+    let add = import("add", [.U64, .Text], .U64)
+    assert call_fault(mut host, add, []) is .Some(.Type)
+    assert call_fault(mut host, add, [.U64(1)]) is .Some(.Type)
+    assert call_fault(mut host, add, [.U64(1), .Text("a"), .Bool(true)]) is .Some(.Type)
+    assert call_fault(mut host, add, [.Text("a"), .U64(1)]) is .Some(.Type)
+    assert host.total == 0
+    assert host.log.is_empty()
+}
+
+test "host dispatch checks the result after the host runs" {
+    let host = Ledger {}
+    let lies = import("lies", [], .Bool)
+    bind([lies.clone()], host)?
+    assert call_fault(mut host, lies, []) is .Some(.Type)
+    assert host.log.len() == 1
+}
+
+test "host dispatch reports every callback failure as a host fault" {
+    let host = Ledger {}
+    assert call_fault(mut host, import("refuse", [], .U64), []) is .Some(.Host)
+    assert call_fault(mut host, import("forge", [], .U64), []) is .Some(.Host)
+    assert host.log.len() == 2
+}
+
+test "host dispatch passes a missing function through" {
+    let host = Ledger {}
+    assert call_fault(mut host, import("absent", [], .U64), []) is .Some(.MissingHost)
+}
+
+test "NoHost offers and runs nothing" {
+    let host = NoHost {}
+    let total = import("total", [], .U64)
+    bind([], host)?
+    assert bind_fault([total.clone()], host) is .Some(.MissingHost)
+    assert call_fault(mut host, total, []) is .Some(.MissingHost)
+}

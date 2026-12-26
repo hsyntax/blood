@@ -1,0 +1,127 @@
+namespace vm;
+
+/// Per execution, shared by all calls. Value units count nodes and bytes of text and keys.
+@derive(Copy)
+pub struct Limits {
+    pub steps: u64 = 1_000_000
+    pub values: u64 = 1_048_576
+}
+
+priv struct Register {
+    priv ready: bool = false
+    priv value: Value = .U64(0)
+}
+
+priv fn read(regs: Vec<Register>, i: u64) -> view Value from { regs } fails { Fault } {
+    if !regs[i].ready { fail .Invalid }
+    regs[i].value
+}
+
+priv fn duplicate(v: Value, mut remaining: u64) -> Value fails { Fault } {
+    charge(v, mut remaining)?
+    v.clone()
+}
+
+priv fn arithmetic(op: u8, a: u64, b: u64) -> u64 fails { Fault } {
+    match op {
+        OP_ADD => a.checked_add(b) catch { std.Overflow { .. } => fail .Trap }
+        OP_SUB => a.checked_sub(b) catch { std.Overflow { .. } => fail .Trap }
+        OP_MUL => a.checked_mul(b) catch { std.Overflow { .. } => fail .Trap }
+        OP_WRAP_ADD => a.wrapping_add(b)
+        OP_WRAP_SUB => a.wrapping_sub(b)
+        OP_WRAP_MUL => a.wrapping_mul(b)
+        OP_DIV => if b == 0 { fail .Trap } else { a / b }
+        OP_REM => if b == 0 { fail .Trap } else { a % b }
+        _ => fail .Invalid
+    }
+}
+
+priv fn binary(op: u8, a: Value, b: Value, mut remaining: u64) -> Value fails { Fault } {
+    if op == OP_GET || op == OP_HAS || op == OP_PUSH || op == OP_CONCAT || ((op == OP_EQ || op == OP_NE) && !(a is .U64)) {
+        return combine(op, a, b, mut remaining)?
+    }
+    let .U64(x) = a else { fail .Type }
+    let .U64(y) = b else { fail .Type }
+    spend(mut remaining, 1)?
+    match op {
+        OP_EQ => .Bool(x == y)
+        OP_NE => .Bool(x != y)
+        OP_LT => .Bool(x < y)
+        OP_LE => .Bool(x <= y)
+        OP_GT => .Bool(x > y)
+        OP_GE => .Bool(x >= y)
+        _ => .U64(arithmetic(op, x, y)?)
+    }
+}
+
+priv fn invoke<H: Host>(m: Module, fn_id: u64, move args: Vec<Value>, depth: u64, mut budget: Limits, mut host: H) -> Value fails { Fault } {
+    if depth > 64 { fail .Limit }
+    let regs = Vec.filled(m.routines[fn_id].registers, Register {})
+    let pos: u64 = 0
+    for arg in move args {
+        regs[pos] = Register { ready: true, value: arg }
+        pos += 1
+    }
+    let pc = m.routines[fn_id].blocks[0]
+    loop {
+        if budget.steps == 0 { fail .Limit }
+        budget.steps -= 1
+        let inst = m.code[pc]
+        pc += 1
+        let (dest, result) = match inst {
+            .Literal { dst, slot } => (dst, duplicate(m.constants[slot], mut budget.values)?)
+            .Unary { op, dst, src } => {
+                let v = read(regs, src)?
+                if op == OP_COPY { (dst, duplicate(v, mut budget.values)?) }
+                else {
+                    spend(mut budget.values, 1)?
+                    (dst, Value.U64(length(v)?))
+                }
+            }
+            .Binary { op, dst, lhs, rhs } => (dst, binary(op, read(regs, lhs)?, read(regs, rhs)?, mut budget.values)?)
+            .Put { dst, obj, key, item } => (dst, put(read(regs, obj)?, read(regs, key)?, read(regs, item)?, mut budget.values)?)
+            .Call { host: external, dst, callee, start, count } => {
+                let params: Vec<Value> = Vec.with_capacity(count)
+                for i in 0..count {
+                    let src = m.arguments[start + i].to_u64()
+                    params.push(duplicate(read(regs, src)?, mut budget.values)?)
+                }
+                if external {
+                    let value = dispatch(mut host, m.imports[callee], params)?
+                    charge(value, mut budget.values)?
+                    (dst, move value)
+                } else {
+                    (dst, invoke(m, callee, move params, depth + 1, mut budget, mut host)?)
+                }
+            }
+            .Return { src } => {
+                if !regs[src].ready { fail .Invalid }
+                return (regs.replace(src, Register {}) ?? fail .Invalid).value
+            }
+            .Jump { block } => {
+                pc = m.routines[fn_id].blocks[block]
+                continue
+            }
+            .Branch { cond, yes, no } => {
+                let .Bool(flag) = read(regs, cond)? else { fail .Type }
+                pc = m.routines[fn_id].blocks[if flag { yes } else { no }]
+                continue
+            }
+            .Trap => fail .Trap
+        }
+        regs[dest] = Register { ready: true, value: result }
+    }
+}
+
+/// Check every import before running the entry, then dispatch only declared host calls.
+pub fn Module.execute_with<H: Host>(m: Module, mut host: H, limits: Limits) -> Value fails { Fault } {
+    bind(m.imports, host)?
+    let budget = limits
+    invoke(m, m.entry, [], 1, mut budget, mut host)?
+}
+
+/// Run a program that requires no host functions.
+pub fn Module.execute(m: Module, steps: u64) -> Value fails { Fault } {
+    let host = NoHost {}
+    m.execute_with(mut host, Limits { steps })?
+}
