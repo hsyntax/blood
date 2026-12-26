@@ -133,6 +133,6 @@ Gzip, Deflate and Zstandard are in `std.compress`.
 - `objc`: Objective-C interop
 - `otel` (early): OpenTelemetry tracing
 - `verify`: property tests, model checking and simulation
-- [`vm`](vm/README.md) runs precompiled Bloodlet scripts with typed host functions
+- `vm`: runs Bloodlet bytecode with typed host calls
 - `walk`: walks directories, following `.gitignore`
 - `watch`, `watch.cabi`: watches a directory tree for changes, also from C
